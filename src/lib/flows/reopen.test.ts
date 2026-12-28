@@ -384,7 +384,15 @@ describe("taps that must NOT revive a run", () => {
   });
 
   it("does not touch the reopen path when a run is already active", async () => {
-    h.state.activeRuns = [{ ...endedRun("active"), ended_at: null }];
+    // A fresh run: a stale one is timed out on this very tap, and then
+    // reviving it is exactly right.
+    h.state.activeRuns = [
+      {
+        ...endedRun("active"),
+        ended_at: null,
+        last_advanced_at: new Date().toISOString(),
+      },
+    ];
     h.state.endedRuns = [endedRun("completed")];
 
     await dispatch();

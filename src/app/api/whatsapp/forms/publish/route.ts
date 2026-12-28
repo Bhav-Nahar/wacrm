@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
+// The access token is hidden from the caller's own client (migration 074),
+// so config reads go through the service role, scoped by account_id.
+import { supabaseAdmin } from '@/lib/flows/admin-client'
 import {
   checkRateLimit,
   rateLimitResponse,
@@ -44,7 +47,7 @@ export async function POST(request: Request) {
   try {
     // Same role gate as the flow builder itself — authoring a form is
     // authoring a flow.
-    const { supabase, accountId, userId } = await requireRole('agent')
+    const { accountId, userId } = await requireRole('agent')
 
     // Each publish mints a permanent object on the user's WABA, so this
     // is rate-limited harder than a read would be. Reuses the send
@@ -70,7 +73,7 @@ export async function POST(request: Request) {
       )
     }
 
-    const { data: config, error: configError } = await supabase
+    const { data: config, error: configError } = await supabaseAdmin()
       .from('whatsapp_config')
       .select('*')
       .eq('account_id', accountId)
@@ -181,9 +184,9 @@ export async function POST(request: Request) {
  */
 export async function GET() {
   try {
-    const { supabase, accountId } = await requireRole('agent')
+    const { accountId } = await requireRole('agent')
 
-    const { data: config } = await supabase
+    const { data: config } = await supabaseAdmin()
       .from('whatsapp_config')
       .select('waba_id, access_token')
       .eq('account_id', accountId)

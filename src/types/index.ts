@@ -1,5 +1,6 @@
 import type { AccountRole } from "@/lib/auth/roles";
 import type { InteractiveMessagePayload } from "@/lib/whatsapp/interactive";
+import type { ContactReferralSource } from "@/lib/contacts/referral-source";
 
 export type {
   InteractiveMessagePayload,
@@ -119,6 +120,8 @@ export interface Contact {
   email?: string;
   company?: string;
   avatar_url?: string;
+  referral_source?: ContactReferralSource | null;
+  referral_received_at?: string | null;
   created_at: string;
   updated_at: string;
   /** Hydrated by queries that embed `contact_tags(tags(*))` (e.g. the
@@ -188,6 +191,9 @@ export interface Conversation {
    *  write it from application code. */
   last_message_from?: 'customer' | 'agent' | 'bot';
   unread_count: number;
+  last_inbound_at?: string | null;
+  last_reply_at?: string | null;
+  closed_at?: string | null;
   created_at: string;
   updated_at: string;
   contact?: Contact;
@@ -309,8 +315,6 @@ export interface WhatsAppConfig {
   user_id: string;
   phone_number_id: string;
   waba_id?: string;
-  access_token: string;
-  verify_token?: string;
   status: 'connected' | 'disconnected';
   connected_at?: string;
   /**
@@ -448,6 +452,7 @@ export interface Broadcast {
    * send. Added in migration 038.
    */
   delivery_locked_at?: string | null;
+  delivery_lease_until?: string | null;
   created_at: string;
 }
 
@@ -562,9 +567,17 @@ export interface SendMessageStepConfig {
  * `send_buttons` / `send_list` step configs carry the full interactive
  * payload (same shape stored on messages + quick replies). `kind` is
  * implied by the step_type but kept on the payload for a uniform shape.
+ *
+ * `wait_for_reply` parks the run after the send until the contact's
+ * next inbound message, which then becomes `message_text` for the
+ * steps after it (migration 045). Not part of the Meta payload — the
+ * send path picks payload fields explicitly, so it never reaches Meta.
  */
-export type SendButtonsStepConfig = InteractiveMessagePayload;
-export type SendListStepConfig = InteractiveMessagePayload;
+export interface InteractiveStepOptions {
+  wait_for_reply?: boolean;
+}
+export type SendButtonsStepConfig = InteractiveMessagePayload & InteractiveStepOptions;
+export type SendListStepConfig = InteractiveMessagePayload & InteractiveStepOptions;
 
 export interface SendTemplateStepConfig {
   template_name: string;
@@ -656,6 +669,7 @@ export interface ConditionStepConfig {
   operand?: string;
   /** For contact_field equals / message_content contains — comparison value */
   value?: string;
+  timezone?: string;
 }
 
 export interface SendWebhookStepConfig {

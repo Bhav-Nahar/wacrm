@@ -41,6 +41,8 @@ import type {
 } from '@/types/whatsapp-onboarding';
 
 const MASKED_TOKEN = '••••••••••••••••';
+const CONFIG_COLUMNS =
+  'id, user_id, phone_number_id, waba_id, status, connected_at, registered_at, subscribed_apps_at, last_registration_error, mirror_inbound_media';
 
 type ConnectionStatus = 'connected' | 'disconnected' | 'unknown';
 type ResetReason = 'token_corrupted' | 'meta_api_error' | null;
@@ -161,6 +163,8 @@ export function WhatsAppConfig() {
   const [verifyToken, setVerifyToken] = useState('');
   const [pin, setPin] = useState('');
   const [tokenEdited, setTokenEdited] = useState(false);
+  const [verifyEdited, setVerifyEdited] = useState(false);
+  const [hasVerifyToken, setHasVerifyToken] = useState(false);
 
   const [mirrorMedia, setMirrorMedia] = useState(true);
   const [savingMirror, setSavingMirror] = useState(false);
@@ -204,7 +208,7 @@ export function WhatsAppConfig() {
 
       const { data, error } = await supabase
         .from('whatsapp_config')
-        .select('*')
+        .select(CONFIG_COLUMNS)
         .eq('account_id', acctId)
         .maybeSingle();
 
@@ -217,7 +221,7 @@ export function WhatsAppConfig() {
         setPhoneNumberId(data.phone_number_id || '');
         setWabaId(data.waba_id || '');
         setAccessToken(MASKED_TOKEN);
-        setVerifyToken('');
+        setVerifyEdited(false);
         setPin('');
         setTokenEdited(false);
         setMirrorMedia(data.mirror_inbound_media !== false);
@@ -227,8 +231,10 @@ export function WhatsAppConfig() {
         setWabaId('');
         setAccessToken('');
         setVerifyToken('');
+        setHasVerifyToken(false);
         setPin('');
         setTokenEdited(false);
+        setVerifyEdited(false);
         setMirrorMedia(true);
       }
       setRegistrationProbe(null);
@@ -238,6 +244,9 @@ export function WhatsAppConfig() {
         try {
           const res = await fetch('/api/whatsapp/config', { method: 'GET' });
           const payload = await res.json();
+          const verifySaved = payload.has_verify_token === true;
+          setHasVerifyToken(verifySaved);
+          setVerifyToken(verifySaved ? MASKED_TOKEN : '');
 
           if (payload.connected) {
             setConnectionStatus('connected');
@@ -436,7 +445,17 @@ export function WhatsAppConfig() {
       const payload: Record<string, unknown> = {
         phone_number_id: phoneNumberId.trim(),
         waba_id: wabaId.trim() || null,
-        verify_token: verifyToken.trim() || null,
+        // Only sent when the user actually typed one. Left out otherwise
+        // (undefined is dropped from the JSON body) so the server keeps the
+        // stored token instead of nulling it — see resolveVerifyTokenForSave.
+        ...(verifyEdited &&
+        verifyToken.trim() &&
+        verifyToken.trim() !== MASKED_TOKEN
+          ? { verify_token: verifyToken.trim() }
+          : {}),
+        // Optional — only sent when the user filled it in. The server
+        // requires it on first save or when changing numbers; for a
+        // simple token rotation, leaving it blank skips re-register.
         pin: pin.trim() || null,
       };
 
@@ -472,7 +491,7 @@ export function WhatsAppConfig() {
 
       if (data.registered === false && data.registration_error) {
         setSaveFailure({
-          message: `Saved, but Meta couldn't register the number: ${data.registration_error}`,
+          message: t('savedButRegistrationFailed', { error: data.registration_error }),
           meta: data.meta ?? null,
         });
         toast.error(
@@ -590,7 +609,9 @@ export function WhatsAppConfig() {
       setWabaId('');
       setAccessToken('');
       setVerifyToken('');
+      setHasVerifyToken(false);
       setTokenEdited(false);
+      setVerifyEdited(false);
       setConnectionStatus('disconnected');
       setResetReason(null);
       setStatusMessage('');
@@ -990,11 +1011,22 @@ export function WhatsAppConfig() {
                 <Input
                   placeholder={t('webhookVerifyTokenPlaceholder')}
                   value={verifyToken}
-                  onChange={(e) => setVerifyToken(e.target.value)}
+                  onChange={(e) => {
+                    setVerifyToken(e.target.value);
+                    setVerifyEdited(true);
+                  }}
+                  onFocus={() => {
+                    if (verifyToken === MASKED_TOKEN) {
+                      setVerifyToken('');
+                      setVerifyEdited(true);
+                    }
+                  }}
                   className="bg-muted border-border text-foreground placeholder:text-muted-foreground"
                 />
                 <p className="text-xs text-muted-foreground">
-                  {t('webhookVerifyTokenHint')}
+                  {hasVerifyToken && !verifyEdited
+                    ? t('webhookVerifyTokenSaved')
+                    : t('webhookVerifyTokenHint')}
                 </p>
               </div>
 

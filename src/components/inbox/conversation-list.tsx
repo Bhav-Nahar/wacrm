@@ -8,12 +8,14 @@ import {
   matchesContactFilters,
   normalizeConversations,
 } from "@/lib/inbox/conversations";
+import { applyInboxFilter, type InboxFilter } from "@/lib/inbox/inbox-filters";
 import { cn } from "@/lib/utils";
 import type { Conversation, ConversationStatus, Tag } from "@/types";
-import { Search, ChevronDown, X, Bot, Clock } from "lucide-react";
+import { Search, ChevronDown, X, Bot, Clock, SquarePen } from "lucide-react";
 import { formatDistanceToNow, formatDistanceToNowStrict } from "date-fns";
 import { useAuth } from "@/hooks/use-auth";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
+import { getDateLocale } from "@/i18n/date-locale";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -23,6 +25,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { GatedButton } from "@/components/ui/gated-button";
+import { useCan } from "@/hooks/use-can";
 
 interface ConversationListProps {
   activeConversationId: string | null;
@@ -41,6 +45,8 @@ interface ConversationListProps {
    * without it the key is simply inert.
    */
   onCloseActive?: () => void;
+  initialFilter?: InboxFilter;
+  onNewConversation?: () => void;
 }
 
 const STATUS_COLORS: Record<ConversationStatus, string> = {
@@ -50,16 +56,6 @@ const STATUS_COLORS: Record<ConversationStatus, string> = {
 };
 
 
-
-type InboxFilter =
-  | ConversationStatus
-  | "all"
-  | "unread"
-  | "bot"
-  | "mine"
-  | "unassigned"
-  | "waiting";
-
 export function ConversationList({
   activeConversationId,
   onSelect,
@@ -67,15 +63,20 @@ export function ConversationList({
   onConversationsLoaded,
   resyncToken = 0,
   onCloseActive,
+  initialFilter = "all",
+  onNewConversation,
 }: ConversationListProps) {
   const t = useTranslations("Inbox.conversationList");
   const { user } = useAuth();
   const userId = user?.id ?? null;
+  const tGate = useTranslations("GatedButton");
+  const canSend = useCan("send-messages");
   
   const FILTER_OPTIONS: { label: string; value: InboxFilter }[] = useMemo(() => [
     { label: t("filterAll"), value: "all" },
     { label: t("filterUnread"), value: "unread" },
     { label: t("filterWaiting"), value: "waiting" },
+    { label: t("filterExpiring"), value: "expiring" },
     { label: t("filterMine"), value: "mine" },
     { label: t("filterUnassigned"), value: "unassigned" },
     { label: t("filterBot"), value: "bot" },
@@ -85,7 +86,13 @@ export function ConversationList({
   ], [t]);
 
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<InboxFilter>("all");
+  const [filter, setFilter] = useState<InboxFilter>(initialFilter);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
   const [loading, setLoading] = useState(true);
   // Contact-based filters (issue #272). Tags use OR logic (a conversation
   // matches if its contact carries any selected tag), consistent with
@@ -180,24 +187,7 @@ export function ConversationList({
   }, [tags]);
 
   const filtered = useMemo(() => {
-    let result = conversations;
-
-    if (filter === "unread") {
-      result = result.filter((c) => c.unread_count > 0);
-    } else if (filter === "bot") {
-      result = result.filter((c) => c.bot_active);
-    } else if (filter === "mine") {
-      // Before auth resolves, userId is null and this matches nothing —
-      // an empty list is the honest answer to "what's assigned to me?"
-      // while we don't yet know who "me" is.
-      result = result.filter((c) => !!userId && c.assigned_agent_id === userId);
-    } else if (filter === "unassigned") {
-      result = result.filter((c) => !c.assigned_agent_id);
-    } else if (filter === "waiting") {
-      result = result.filter(isWaitingOnUs);
-    } else if (filter !== "all") {
-      result = result.filter((c) => c.status === filter);
-    }
+    let result = applyInboxFilter(conversations, filter, now, userId);
 
     // Contact-based filters (tags via OR logic, exact company match).
     if (selectedTagIds.length > 0 || selectedCompany !== null) {
@@ -220,7 +210,7 @@ export function ConversationList({
     }
 
     return result;
-  }, [conversations, filter, search, selectedTagIds, selectedCompany, userId]);
+  }, [conversations, filter, now, search, selectedTagIds, selectedCompany, userId]);
 
   const toggleTag = useCallback((id: string) => {
     setSelectedTagIds((prev) =>
@@ -328,15 +318,31 @@ export function ConversationList({
     <div className="flex h-full w-full flex-col border-r border-border bg-card lg:w-80">
       {/* Search + Filter */}
       <div className="space-y-2 border-b border-border p-3">
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            ref={searchRef}
-            value={search}
-            onChange={handleSearchChange}
-            placeholder={t("searchPlaceholder")}
-            className="border-border bg-muted pl-9 text-sm text-foreground placeholder-muted-foreground focus:border-primary/50"
-          />
+        <div className="flex items-center gap-2">
+          <div className="relative min-w-0 flex-1">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              ref={searchRef}
+              value={search}
+              onChange={handleSearchChange}
+              placeholder={t("searchPlaceholder")}
+              className="border-border bg-muted pl-9 text-sm text-foreground placeholder-muted-foreground focus:border-primary/50"
+            />
+          </div>
+          {onNewConversation && (
+            <GatedButton
+              variant="outline"
+              size="icon"
+              canAct={canSend}
+              gateReason={tGate("reasons.sendMessages")}
+              title={t("newMessage")}
+              aria-label={t("newMessage")}
+              onClick={onNewConversation}
+              className="shrink-0"
+            >
+              <SquarePen className="h-4 w-4" />
+            </GatedButton>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
@@ -539,6 +545,7 @@ function ConversationItem({
   onSelect,
   t,
 }: ConversationItemProps) {
+  const dateLocale = getDateLocale(useLocale());
   const contact = conversation.contact;
   const displayName = contact?.name || contact?.phone || t("unknown");
   const initials = displayName.charAt(0).toUpperCase();
@@ -549,6 +556,7 @@ function ConversationItem({
 
   const timeAgo = conversation.last_message_at
     ? formatDistanceToNow(new Date(conversation.last_message_at), {
+        locale: dateLocale,
         addSuffix: false,
       })
     : "";

@@ -88,10 +88,17 @@ BEGIN
   -- plain replay can't catch it). Assert the qualified form is what's
   -- actually installed.
   IF pg_get_functiondef(
-       'public.create_broadcast_with_recipients(uuid,uuid,text,text,text,integer,uuid[],jsonb[])'::regprocedure
+       'public.create_broadcast_with_recipients(uuid,uuid,text,text,text,integer,uuid[],jsonb)'::regprocedure
      ) NOT LIKE '%RETURNING id, broadcast_recipients.contact_id%' THEN
     RAISE EXCEPTION
       'create_broadcast_with_recipients still has the ambiguous RETURNING — migration 045 did not apply';
+  END IF;
+
+  IF to_regprocedure(
+       'public.create_broadcast_with_recipients(uuid,uuid,text,text,text,integer,uuid[],jsonb[])'
+     ) IS NOT NULL THEN
+    RAISE EXCEPTION
+      'the JSONB[] overload of create_broadcast_with_recipients still exists — migration 049 did not apply';
   END IF;
 
   -- The failure-reason columns (046) are only ever written by the
@@ -105,6 +112,171 @@ BEGIN
   ) <> 3 THEN
     RAISE EXCEPTION
       'messages.error_code/error_title/error_details are missing — migration 046 did not apply';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'storage' AND tablename = 'objects'
+      AND cmd IN ('SELECT', 'ALL')
+      AND (roles && ARRAY['public', 'anon']::name[])
+      AND (qual LIKE '%avatars%' OR qual LIKE '%flow-media%' OR qual LIKE '%chat-media%')
+  ) THEN
+    RAISE EXCEPTION
+      'a storage SELECT policy on avatars/flow-media/chat-media still applies to anon — migration 043 did not apply';
+  END IF;
+  IF (
+    SELECT COUNT(*) FROM pg_policies
+    WHERE schemaname = 'storage' AND tablename = 'objects' AND cmd = 'SELECT'
+      AND roles = ARRAY['authenticated']::name[]
+      AND policyname IN (
+        'Users can read their own avatar',
+        'Members can read flow media',
+        'Members can read chat media'
+      )
+  ) <> 3 THEN
+    RAISE EXCEPTION
+      'the scoped storage SELECT policies are missing — migration 043 did not apply';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM unnest(ARRAY[
+      'public._bcast_bump(uuid,text,integer)',
+      'public.recompute_broadcast_counts(uuid)',
+      'public.claim_ai_reply_slot(uuid,integer)',
+      'public.record_webhook_failure(uuid,integer)',
+      'public.merge_duplicate_contacts()',
+      'public.merge_duplicate_conversations()'
+    ]::regprocedure[]) AS f(fn)
+    WHERE has_function_privilege('anon', f.fn, 'EXECUTE')
+       OR has_function_privilege('authenticated', f.fn, 'EXECUTE')
+       OR NOT has_function_privilege('service_role', f.fn, 'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION
+      'an internal SECURITY DEFINER function is still executable by anon/authenticated — migration 044 did not apply';
+  END IF;
+
+  -- 045 widens the automation_pending_executions status CHECK. It is a
+  -- DROP + ADD by name, so a wrong constraint name would leave the old
+  -- CHECK in place and every "wait for reply" park would be rejected at
+  -- runtime, not at migration time.
+  IF pg_get_constraintdef(
+       (SELECT oid FROM pg_constraint
+        WHERE conname = 'automation_pending_executions_status_check')
+     ) NOT LIKE '%awaiting_reply%' THEN
+    RAISE EXCEPTION
+      'automation_pending_executions_status_check does not allow awaiting_reply — migration 045 did not apply';
+  END IF;
+  IF to_regclass('public.idx_automation_pending_awaiting_reply') IS NULL THEN
+    RAISE EXCEPTION
+      'idx_automation_pending_awaiting_reply is missing — migration 045 did not apply';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND column_default LIKE '%uuid_generate_v%'
+  ) THEN
+    RAISE EXCEPTION
+      'a public column default still calls uuid-ossp; use gen_random_uuid() so a fresh hosted db push does not hit 42883';
+  END IF;
+
+  IF to_regprocedure('public.dashboard_overview(integer,text)') IS NULL THEN
+    RAISE EXCEPTION 'public.dashboard_overview(integer, text) is missing — migration 059 did not apply';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'messages_track_conversation_times') THEN
+    RAISE EXCEPTION 'messages_track_conversation_times trigger is missing — migration 059 did not apply';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'conversations_stamp_closed_at')
+     OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'deals_stamp_closed_at') THEN
+    RAISE EXCEPTION 'closed_at triggers are missing — migration 059 did not apply';
+  END IF;
+  IF has_function_privilege('anon', 'public.dashboard_overview(integer,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'anon can execute dashboard_overview — migration 059 grants are wrong';
+  END IF;
+
+  IF to_regprocedure('public.leave_account()') IS NULL THEN
+    RAISE EXCEPTION 'public.leave_account() is missing — migration 061 did not apply';
+  END IF;
+  IF has_function_privilege('anon', 'public.leave_account()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'anon can execute leave_account — migration 061 grants are wrong';
+  END IF;
+  IF has_function_privilege('authenticated', 'public.detach_member_to_personal_account(uuid,uuid)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'authenticated can execute detach_member_to_personal_account — migration 061 grants are wrong';
+  END IF;
+  IF pg_get_functiondef('public.remove_account_member(uuid)'::regprocedure)
+     NOT LIKE '%detach_member_to_personal_account%' THEN
+    RAISE EXCEPTION 'remove_account_member does not use the shared detach helper — migration 061 did not apply';
+  END IF;
+  IF to_regprocedure('public.filter_contacts_by_tags(uuid[],text,integer,integer,text)') IS NULL THEN
+    RAISE EXCEPTION 'public.filter_contacts_by_tags with p_phone_pattern is missing — migration 062 did not apply';
+  END IF;
+  IF to_regprocedure('public.filter_contacts_by_tags(uuid[],text,integer,integer)') IS NOT NULL THEN
+    RAISE EXCEPTION 'the four-argument filter_contacts_by_tags still exists — migration 062 did not drop it';
+  END IF;
+  IF (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'contacts'
+      AND column_name IN ('referral_source', 'referral_received_at')
+  ) <> 2 THEN
+    RAISE EXCEPTION 'contacts referral columns are missing — migration 063 did not apply';
+  END IF;
+  IF to_regclass('public.uq_automation_pending_wait_per_contact_step') IS NULL THEN
+    RAISE EXCEPTION 'uq_automation_pending_wait_per_contact_step is missing — migration 065 did not apply';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'messages' AND policyname = 'messages_modify') THEN
+    RAISE EXCEPTION 'messages_modify still exists — migration 066 did not apply';
+  END IF;
+  IF has_table_privilege('authenticated', 'public.whatsapp_config', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.whatsapp_config', 'INSERT') THEN
+    RAISE EXCEPTION 'authenticated can still write whatsapp_config directly — migration 067 did not apply';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'whatsapp_config'
+      AND column_name = 'app_secret_binding'
+  ) THEN
+    RAISE EXCEPTION 'whatsapp_config.app_secret_binding is missing — migration 070 did not apply';
+  END IF;
+  IF has_column_privilege('authenticated', 'public.whatsapp_config', 'app_secret_binding', 'UPDATE') THEN
+    RAISE EXCEPTION 'authenticated can write whatsapp_config.app_secret_binding';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'deals_enforce_pipeline_account') THEN
+    RAISE EXCEPTION 'deals_enforce_pipeline_account trigger is missing — migration 068 did not apply';
+  END IF;
+  IF (
+    SELECT COUNT(*) FROM storage.buckets
+    WHERE id IN ('avatars', 'flow-media', 'chat-media')
+  ) <> 3 THEN
+    RAISE EXCEPTION 'the avatars, flow-media and chat-media bucket rows are not all present';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM storage.buckets
+    WHERE id IN ('avatars', 'flow-media', 'chat-media')
+      AND public IS DISTINCT FROM FALSE
+  ) THEN
+    RAISE EXCEPTION 'a media bucket is still public — migration 069 did not apply';
+  END IF;
+  IF public.storage_media_proxy_url(
+       'https://ci.example.supabase.co/storage/v1/object/public/chat-media/account-11111111-2222-3333-4444-555555555555/1700000000000-photo.png'
+     ) IS DISTINCT FROM
+       '/api/media/chat-media/account-11111111-2222-3333-4444-555555555555/1700000000000-photo.png'
+     OR public.storage_media_proxy_url('https://cdn.example.com/photo.png')
+       IS DISTINCT FROM 'https://cdn.example.com/photo.png' THEN
+    RAISE EXCEPTION 'storage_media_proxy_url does not rewrite public bucket URLs — migration 069 did not apply';
+  END IF;
+  IF (
+    SELECT COUNT(DISTINCT tgrelid) FROM pg_trigger
+    WHERE tgname = 'normalize_storage_media_urls'
+      AND tgrelid IN (
+        'public.messages'::regclass,
+        'public.profiles'::regclass,
+        'public.message_templates'::regclass,
+        'public.flow_nodes'::regclass
+      )
+  ) <> 4 THEN
+    RAISE EXCEPTION 'normalize_storage_media_urls triggers are missing — migration 069 did not apply';
   END IF;
 
   RAISE NOTICE 'schema verification passed';

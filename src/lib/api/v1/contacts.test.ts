@@ -17,7 +17,9 @@ import {
   serializeContact,
   findOrCreateContact,
   setContactTags,
+  addContactTags,
   ContactError,
+  contactSearchFilter,
 } from './contacts';
 
 describe('serializeContact', () => {
@@ -44,6 +46,8 @@ describe('serializeContact', () => {
       company: 'Acme',
       avatar_url: null,
       tags: [{ id: 't1', name: 'vip', color: '#fff' }],
+      referral_source: null,
+      referral_received_at: null,
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-02T00:00:00Z',
     });
@@ -61,6 +65,32 @@ describe('serializeContact', () => {
       updated_at: 'b',
     };
     expect(serializeContact(row).tags).toEqual([]);
+  });
+
+  it('exposes the stored first-touch referral source', () => {
+    const row = {
+      id: 'c3',
+      phone: '+1',
+      created_at: 'a',
+      updated_at: 'b',
+      referral_source: {
+        source_type: 'ad',
+        source_id: '120200000',
+        source_url: 'https://fb.me/abc',
+        headline: 'Spring sale',
+        ctwa_clid: 'clid-1',
+      },
+      referral_received_at: '2026-11-01T10:00:00.000Z',
+    };
+    const contact = serializeContact(row);
+    expect(contact.referral_source).toEqual({
+      source_type: 'ad',
+      source_id: '120200000',
+      source_url: 'https://fb.me/abc',
+      headline: 'Spring sale',
+      ctwa_clid: 'clid-1',
+    });
+    expect(contact.referral_received_at).toBe('2026-11-01T10:00:00.000Z');
   });
 });
 
@@ -95,8 +125,20 @@ describe('setContactTags', () => {
    * `contact_tags` calls `setContactTags` makes: the current-joins read
    * and the diff delete. Records which tag ids were removed.
    */
-  function fakeContactTagsDb(currentTagIds: string[]) {
+  function fakeContactTagsDb(currentTagIds: string[], ownerAccountId = 'acc') {
     const removed: string[] = [];
+    const contacts = {
+      select: () => ({
+        eq: () => ({
+          eq: (_col: string, accountId: string) => ({
+            maybeSingle: async () => ({
+              data: accountId === ownerAccountId ? { id: 'c1' } : null,
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    };
     const builder = {
       select: () => ({
         eq: async () => ({
@@ -115,6 +157,7 @@ describe('setContactTags', () => {
     };
     const db = {
       from: (table: string) => {
+        if (table === 'contacts') return contacts;
         expect(table).toBe('contact_tags');
         return builder;
       },
@@ -122,8 +165,6 @@ describe('setContactTags', () => {
     return { db, removed };
   }
 
-  // `resolveImportTagIds` returns EVERY tag in the account (it loads them
-  // all for case-insensitive matching), not just the requested names.
   const allAccountTags = new Map([
     ['a', 'tag-a'],
     ['b', 'tag-b'],
@@ -141,6 +182,16 @@ describe('setContactTags', () => {
       added: true,
       dispatched: false,
     });
+  });
+
+  it('refuses a contact from another account before touching its tags', async () => {
+    const { db, removed } = fakeContactTagsDb(['tag-c'], 'other-account');
+
+    await expect(setContactTags(db, 'acc', 'user', 'c1', [])).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(removed).toEqual([]);
+    expect(addContactTagAndDispatch).not.toHaveBeenCalled();
   });
 
   it('only attaches the requested tags and removes unrelated ones (#560)', async () => {
@@ -168,6 +219,18 @@ describe('setContactTags', () => {
     expect(removed).toEqual([]);
   });
 
+  it('addContactTags attaches only missing requested tags and removes nothing', async () => {
+    const { db, removed } = fakeContactTagsDb(['tag-a', 'tag-c']);
+
+    await addContactTags(db, 'acc', 'user', 'c1', ['a', 'b']);
+
+    const added = addContactTagAndDispatch.mock.calls.map(
+      ([input]) => (input as { tagId: string }).tagId
+    );
+    expect(added).toEqual(['tag-b']);
+    expect(removed).toEqual([]);
+  });
+
   it('clears every tag when passed an empty list', async () => {
     const { db, removed } = fakeContactTagsDb(['tag-a', 'tag-c']);
 
@@ -175,5 +238,29 @@ describe('setContactTags', () => {
 
     expect(addContactTagAndDispatch).not.toHaveBeenCalled();
     expect(removed.sort()).toEqual(['tag-a', 'tag-c']);
+  });
+});
+
+describe('contactSearchFilter', () => {
+  it('searches the phone column by digits only so a +E.164 query matches', () => {
+    expect(contactSearchFilter('+1 (415) 555-1234')).toBe(
+      'name.ilike.*+1 415 555-1234*,phone.ilike.*14155551234*'
+    );
+  });
+
+  it('skips the phone condition when the search has no digits', () => {
+    expect(contactSearchFilter('Jane')).toBe('name.ilike.*Jane*');
+  });
+
+  it('returns null for a search that sanitizes to nothing', () => {
+    expect(contactSearchFilter('  ,()*%  ')).toBeNull();
+  });
+
+  it('strips PostgREST delimiters and ilike wildcards from the term', () => {
+    expect(contactSearchFilter('a,b)c(d*e%f')).toBe('name.ilike.*abcdef*');
+  });
+
+  it('escapes the single-character ilike wildcard', () => {
+    expect(contactSearchFilter('jane_doe')).toBe('name.ilike.*jane\\_doe*');
   });
 });

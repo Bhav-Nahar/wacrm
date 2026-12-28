@@ -21,6 +21,9 @@
  */
 
 import { NextResponse } from 'next/server';
+import { getT } from '@/lib/i18n/translate';
+
+const t = getT('LibErrors');
 
 export interface RateLimitOptions {
   /** Max requests allowed in `windowMs`. */
@@ -89,15 +92,46 @@ export function checkRateLimit(
   };
 }
 
+const UNKNOWN_CLIENT_IP = 'unknown';
+const HEADER_NAME_PATTERN = /^[a-z0-9-]+$/;
+
+function rightmostHop(forwardedFor: string): string | null {
+  const hops = forwardedFor
+    .split(',')
+    .map((hop) => hop.trim())
+    .filter(Boolean);
+  return hops[hops.length - 1] ?? null;
+}
+
+function readClientIpHeader(request: Request, header: string): string | null {
+  const value = request.headers.get(header);
+  if (!value) return null;
+  if (header === 'x-forwarded-for') return rightmostHop(value);
+  return value.trim() || null;
+}
+
 /**
  * Standard 429 response with the headers clients expect (RFC 6585 +
  * draft-ietf-httpapi-ratelimit-headers). Callers just `return` this.
  */
+export function getClientIp(request: Request): string {
+  const trustedHeader = process.env.TRUSTED_CLIENT_IP_HEADER?.trim().toLowerCase();
+  if (trustedHeader) {
+    if (!HEADER_NAME_PATTERN.test(trustedHeader)) return UNKNOWN_CLIENT_IP;
+    return readClientIpHeader(request, trustedHeader) ?? UNKNOWN_CLIENT_IP;
+  }
+  return (
+    readClientIpHeader(request, 'x-real-ip') ??
+    readClientIpHeader(request, 'x-forwarded-for') ??
+    UNKNOWN_CLIENT_IP
+  );
+}
+
 export function rateLimitResponse(result: RateLimitResult): NextResponse {
   const retryAfterSec = Math.max(1, Math.ceil((result.reset - Date.now()) / 1000));
   return NextResponse.json(
     {
-      error: 'Rate limit exceeded',
+      error: t('rateLimitExceeded'),
       retry_after_seconds: retryAfterSec,
     },
     {
@@ -173,6 +207,10 @@ export const RATE_LIMITS = {
    *  capping a stampede; excess inbounds simply don't get an auto-reply
    *  (they still land in the inbox for a human). */
   aiAutoReplyAccount: { limit: 30, windowMs: 60_000 },
+  whatsappAdmin: { limit: 30, windowMs: 60_000 },
+  whatsappHealth: { limit: 30, windowMs: 60_000 },
+  whatsappMedia: { limit: 240, windowMs: 60_000 },
+  automationTrigger: { limit: 30, windowMs: 60_000 },
 } as const;
 
 /** Test-only helper. Clears the in-memory state so unit tests don't
