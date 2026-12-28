@@ -6,11 +6,9 @@
  *   1. INBOUND — `/api/whatsapp/media/<mediaId>`, our own auth-gated proxy
  *      (`src/app/api/whatsapp/media/[mediaId]/route.ts`). Meta only hands
  *      the bytes to a request carrying the account's access token, so the
- *      browser can't reach them on its own, and `next.config.ts` puts
- *      `Cache-Control: no-store` on every `/api/*` response, so nothing
- *      caches them at the HTTP layer either.
+ *      browser can't reach them on its own.
  *
- *   2. OUTBOUND — a public `chat-media` bucket URL (migration 023). Plain
+ *   2. OUTBOUND — a `chat-media` bucket URL (migration 023). Plain
  *      https that the browser fetches and caches like any other image.
  *
  * The thumbnail, the lightbox and a download all want the same bytes. For
@@ -78,7 +76,7 @@ function remember(url: string, blob: Blob): void {
 /**
  * Fetch the bytes behind a `media_url`.
  *
- * Proxy URLs are cached (and concurrent callers de-duplicated); public
+ * Proxy URLs are cached (and concurrent callers de-duplicated);
  * bucket URLs are fetched straight through, since the browser's own HTTP
  * cache already covers them and a 16 MB video has no business sitting in
  * a JS-side cache.

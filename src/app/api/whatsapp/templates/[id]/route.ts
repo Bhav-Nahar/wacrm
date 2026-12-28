@@ -1,16 +1,28 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
+import { supabaseAdmin } from '@/lib/flows/admin-client'
+import {
+  ForbiddenError,
+  UnauthorizedError,
+  toErrorResponse,
+} from '@/lib/auth/account'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   deleteMessageTemplate,
   editMessageTemplate,
 } from '@/lib/whatsapp/meta-api'
-import {
-  validateTemplatePayload,
-  type TemplatePayload,
-} from '@/lib/whatsapp/template-validators'
+import { validateTemplatePayload } from '@/lib/whatsapp/template-validators'
 import { buildMetaTemplatePayload } from '@/lib/whatsapp/template-components'
 import { ensureMediaHeaderHandle } from '@/lib/whatsapp/template-header-handle'
+import { canEditTemplateCategory } from '@/lib/whatsapp/template-category-edit'
+import {
+  isTemplatesDryRun as isDryRun,
+  readTemplatePayload,
+  requireTemplateAdmin,
+  templatePayloadColumns,
+} from '@/lib/whatsapp/template-route-helpers'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('Api')
 
 /**
  * Per-template lifecycle endpoint.
@@ -27,6 +39,12 @@ import { ensureMediaHeaderHandle } from '@/lib/whatsapp/template-header-handle'
  * Initial submission (DRAFT → PENDING) lives at the sibling
  * /submit endpoint — keep this route narrowly about lifecycle of
  * already-submitted templates.
+ *
+ * Both handlers require 'admin' (GHSA-m4fx-g6pr-hrw8): message
+ * templates are settings-class data, and the Meta call happens before
+ * the local mutation, so the admin-only message_templates_update /
+ * _delete RLS policies were no backstop at all — a viewer or agent got
+ * the remote edit or delete through and only the local write bounced.
  */
 
 const EDITABLE_STATUSES = new Set(['APPROVED', 'REJECTED', 'PAUSED'])
@@ -37,73 +55,54 @@ const EDITABLE_STATUSES = new Set(['APPROVED', 'REJECTED', 'PAUSED'])
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-function isDryRun(): boolean {
-  return (
-    process.env.WHATSAPP_TEMPLATES_DRY_RUN === 'true' ||
-    process.env.WHATSAPP_TEMPLATES_DRY_RUN === '1'
-  )
+type TemplateIdContext = { params: Promise<{ id: string }> }
+
+async function readTemplateId(
+  context: TemplateIdContext,
+): Promise<{ ok: true; id: string } | { ok: false; response: NextResponse }> {
+  const { id } = await context.params
+  if (!UUID_RE.test(id)) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: t('templates.invalidId') },
+        { status: 400 },
+      ),
+    }
+  }
+  return { ok: true, id }
 }
 
-export async function PATCH(
-  request: Request,
-  context: { params: Promise<{ id: string }> },
-) {
+export async function PATCH(request: Request, context: TemplateIdContext) {
   try {
-    const { id } = await context.params
-    if (!UUID_RE.test(id)) {
-      return NextResponse.json(
-        { error: 'Invalid template id.' },
-        { status: 400 },
-      )
-    }
-    const supabase = await createClient()
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
+    const parsedId = await readTemplateId(context)
+    if (!parsedId.ok) return parsedId.response
+    const { id } = parsedId
+    // Edits reach Meta before the local write, so check the role first.
+    const auth = await requireTemplateAdmin()
+    if (!auth.ok) return auth.response
+    const { supabase, accountId } = auth.ctx
 
-    // Resolve the caller's account_id so template + whatsapp_config
-    // lookups work for teammates who didn't author the row.
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('account_id')
-      .eq('user_id', user.id)
-      .maybeSingle()
-    const accountId = profile?.account_id as string | undefined
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
+    const body = await readTemplatePayload(request)
+    if (!body.ok) return body.response
+    const payload = body.payload
 
-    let payload: TemplatePayload
-    try {
-      payload = (await request.json()) as TemplatePayload
-    } catch {
-      return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 })
-    }
-
-    // RLS handles ownership, but we need the existing row to read
-    // meta_template_id and status — fetch explicitly.
+    // Need meta_template_id and status from the existing row.
     const { data: existing, error: lookupErr } = await supabase
       .from('message_templates')
-      .select('id, name, status, meta_template_id, language')
+      .select('id, name, status, category, meta_template_id, language')
       .eq('id', id)
       .eq('account_id', accountId)
       .maybeSingle()
     if (lookupErr || !existing) {
-      return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
+      return NextResponse.json({ error: t('templates.notFound') }, { status: 404 })
     }
 
     if (!existing.meta_template_id) {
       return NextResponse.json(
         {
           error:
-            'This template was never submitted to Meta — use New Template to submit it instead.',
+            t('templates.neverSubmitted'),
         },
         { status: 400 },
       )
@@ -112,7 +111,7 @@ export async function PATCH(
     if (!EDITABLE_STATUSES.has(existing.status)) {
       return NextResponse.json(
         {
-          error: `Templates in status ${existing.status} cannot be edited. Allowed: APPROVED, REJECTED, PAUSED.`,
+          error: t('templates.statusNotEditable', { status: String(existing.status) }),
         },
         { status: 400 },
       )
@@ -122,7 +121,7 @@ export async function PATCH(
       return NextResponse.json(
         {
           error:
-            'AUTHENTICATION templates are not editable here — manage them in Meta WhatsApp Manager.',
+            t('templates.authNotEditable'),
         },
         { status: 400 },
       )
@@ -132,20 +131,28 @@ export async function PATCH(
       validateTemplatePayload(payload)
     } catch (e) {
       return NextResponse.json(
-        { error: e instanceof Error ? e.message : 'Validation failed.' },
+        { error: e instanceof Error ? e.message : t('templates.validationFailed') },
+        { status: 400 },
+      )
+    }
+
+    const categoryChanged = payload.category !== existing.category
+    if (categoryChanged && !canEditTemplateCategory(existing.status)) {
+      return NextResponse.json(
+        { error: t('templates.categoryLockedApproved') },
         { status: 400 },
       )
     }
 
     if (!isDryRun()) {
-      const { data: config, error: configError } = await supabase
+      const { data: config, error: configError } = await supabaseAdmin()
         .from('whatsapp_config')
         .select('*')
         .eq('account_id', accountId)
         .single()
       if (configError || !config) {
         return NextResponse.json(
-          { error: 'WhatsApp not configured.' },
+          { error: t('common.whatsappNotConfiguredDot') },
           { status: 400 },
         )
       }
@@ -155,10 +162,10 @@ export async function PATCH(
       // handle on every edit (Meta replaces components wholesale). Derive
       // from header_media_url.
       try {
-        await ensureMediaHeaderHandle(payload, accessToken)
+        await ensureMediaHeaderHandle(payload, accessToken, accountId)
       } catch (e) {
         return NextResponse.json(
-          { error: e instanceof Error ? e.message : 'Header media upload failed.' },
+          { error: e instanceof Error ? e.message : t('templates.headerUploadFailed') },
           { status: 400 },
         )
       }
@@ -169,9 +176,10 @@ export async function PATCH(
           metaTemplateId: existing.meta_template_id,
           accessToken,
           components: metaPayload.components,
+          category: categoryChanged ? metaPayload.category : undefined,
         })
       } catch (e) {
-        const message = e instanceof Error ? e.message : 'Meta edit failed.'
+        const message = e instanceof Error ? e.message : t('templates.metaEditFailed')
         await supabase
           .from('message_templates')
           .update({
@@ -179,6 +187,7 @@ export async function PATCH(
             last_submitted_at: new Date().toISOString(),
           })
           .eq('id', id)
+          .eq('account_id', accountId)
         return NextResponse.json({ error: message }, { status: 502 })
       }
     }
@@ -188,27 +197,21 @@ export async function PATCH(
       .from('message_templates')
       .update({
         category: payload.category,
-        header_type: payload.header_type ?? null,
-        header_content: payload.header_content ?? null,
-        header_media_url: payload.header_media_url ?? null,
-        header_handle: payload.header_handle ?? null,
-        body_text: payload.body_text,
-        footer_text: payload.footer_text ?? null,
-        buttons: payload.buttons ?? null,
-        sample_values: payload.sample_values ?? null,
+        ...templatePayloadColumns(payload),
         status: 'PENDING',
         submission_error: null,
         rejection_reason: null,
         last_submitted_at: new Date().toISOString(),
       })
       .eq('id', id)
+      .eq('account_id', accountId)
       .select()
       .single()
 
     if (updErr) {
       return NextResponse.json(
         {
-          error: `Edited on Meta but failed to save locally: ${updErr.message}. Run "Sync from Meta" to recover.`,
+          error: t('templates.editedSaveFailed', { message: updErr.message }),
         },
         { status: 500 },
       )
@@ -220,53 +223,29 @@ export async function PATCH(
       dry_run: isDryRun(),
     })
   } catch (error) {
+    if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
+      return toErrorResponse(error)
+    }
     console.error('Error editing template:', error)
     return NextResponse.json(
       {
         error:
-          error instanceof Error ? error.message : 'Failed to edit template.',
+          error instanceof Error ? error.message : t('templates.editFailed'),
       },
       { status: 500 },
     )
   }
 }
 
-export async function DELETE(
-  _request: Request,
-  context: { params: Promise<{ id: string }> },
-) {
+export async function DELETE(_request: Request, context: TemplateIdContext) {
   try {
-    const { id } = await context.params
-    if (!UUID_RE.test(id)) {
-      return NextResponse.json(
-        { error: 'Invalid template id.' },
-        { status: 400 },
-      )
-    }
-    const supabase = await createClient()
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    // Same account-scoping rationale as the PATCH handler above —
-    // teammates need to be able to operate on shared templates +
-    // the shared whatsapp_config.
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('account_id')
-      .eq('user_id', user.id)
-      .maybeSingle()
-    const accountId = profile?.account_id as string | undefined
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
+    const parsedId = await readTemplateId(context)
+    if (!parsedId.ok) return parsedId.response
+    const { id } = parsedId
+    // Deletes on Meta first, so check the role first (as in PATCH).
+    const auth = await requireTemplateAdmin()
+    if (!auth.ok) return auth.response
+    const { supabase, accountId } = auth.ctx
 
     const { data: existing, error: lookupErr } = await supabase
       .from('message_templates')
@@ -275,18 +254,18 @@ export async function DELETE(
       .eq('account_id', accountId)
       .maybeSingle()
     if (lookupErr || !existing) {
-      return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
+      return NextResponse.json({ error: t('templates.notFound') }, { status: 404 })
     }
 
     if (existing.meta_template_id && !isDryRun()) {
-      const { data: config, error: configError } = await supabase
+      const { data: config, error: configError } = await supabaseAdmin()
         .from('whatsapp_config')
         .select('*')
         .eq('account_id', accountId)
         .single()
       if (configError || !config || !config.waba_id) {
         return NextResponse.json(
-          { error: 'WhatsApp not configured — cannot delete on Meta.' },
+          { error: t('templates.notConfiguredDelete') },
           { status: 400 },
         )
       }
@@ -299,7 +278,7 @@ export async function DELETE(
           metaTemplateId: existing.meta_template_id,
         })
       } catch (e) {
-        const message = e instanceof Error ? e.message : 'Meta delete failed.'
+        const message = e instanceof Error ? e.message : t('templates.metaDeleteFailed')
         return NextResponse.json({ error: message }, { status: 502 })
       }
     }
@@ -308,10 +287,11 @@ export async function DELETE(
       .from('message_templates')
       .delete()
       .eq('id', id)
+      .eq('account_id', accountId)
     if (delErr) {
       return NextResponse.json(
         {
-          error: `Deleted on Meta but failed to delete locally: ${delErr.message}.`,
+          error: t('templates.deletedLocalFailed', { message: delErr.message }),
         },
         { status: 500 },
       )
@@ -319,11 +299,14 @@ export async function DELETE(
 
     return NextResponse.json({ success: true, dry_run: isDryRun() })
   } catch (error) {
+    if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
+      return toErrorResponse(error)
+    }
     console.error('Error deleting template:', error)
     return NextResponse.json(
       {
         error:
-          error instanceof Error ? error.message : 'Failed to delete template.',
+          error instanceof Error ? error.message : t('templates.deleteFailed'),
       },
       { status: 500 },
     )

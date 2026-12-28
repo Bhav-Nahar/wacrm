@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 import { usePresence } from "@/hooks/use-presence";
@@ -27,9 +27,12 @@ import {
   RefreshCw,
   PanelRightOpen,
   PanelRightClose,
+  CircleCheck,
+  RotateCcw,
+  Search,
 } from "lucide-react";
 import { format, isToday, isYesterday, differenceInHours } from "date-fns";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import {
   DropdownMenu,
@@ -50,11 +53,33 @@ import {
 } from "./message-composer";
 import { deleteAccountMedia } from "@/lib/storage/upload-media";
 import { TemplatePicker } from "./template-picker";
+import { ThreadSearch } from "./thread-search";
 import { AiThreadBanner } from "./ai-thread-banner";
 import { buildReplyPreview } from "./reply-quote";
-import { renderTemplateBody } from "@/lib/whatsapp/template-body";
+import {
+  renderTemplateBody,
+  templateHeaderMediaUrl,
+} from "@/lib/whatsapp/template-body";
+import {
+  matchMessageTemplate,
+  templateNamesInMessages,
+} from "@/lib/whatsapp/template-message-view";
 import { contactHandle } from "@/lib/whatsapp/wa-identity";
+import { resolveAssignmentResult } from "@/lib/inbox/assignment";
+import { fetchOlderMessagePage } from "@/lib/inbox/message-history";
+import {
+  businessReactionOn,
+  withBusinessReaction,
+} from "@/lib/inbox/business-reaction";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import {
+  confirmedSendUpdate,
+  isTempMessage,
+  newTempMessageId,
+} from "@/lib/inbox/optimistic-messages";
+
+const MESSAGE_PAGE_SIZE = 200;
 
 interface ReplyDraft {
   id: string;
@@ -66,7 +91,8 @@ interface MessageThreadProps {
   conversation: Conversation | null;
   contact: Contact | null;
   messages: Message[];
-  onMessagesLoaded: (messages: Message[]) => void;
+  onMessagesLoaded: (messages: Message[], conversationId: string) => void;
+  onOlderMessagesLoaded?: (messages: Message[]) => void;
   onNewMessage: (message: Message) => void;
   onUpdateMessage: (id: string, updates: Partial<Message>) => void;
   onStatusChange: (conversationId: string, status: ConversationStatus) => void;
@@ -108,11 +134,11 @@ interface MessageThreadProps {
   onToggleContactPanel?: () => void;
 }
 
-function formatDateSeparator(dateStr: string, t: ReturnType<typeof useTranslations>): string {
+function formatDateSeparator(dateStr: string, t: ReturnType<typeof useTranslations>, locale: string): string {
   const date = new Date(dateStr);
   if (isToday(date)) return t("today");
   if (isYesterday(date)) return t("yesterday");
-  return format(date, "MMMM d, yyyy");
+  return date.toLocaleDateString(locale, { month: "long", day: "numeric", year: "numeric" });
 }
 
 function groupMessagesByDate(messages: Message[]) {
@@ -155,6 +181,7 @@ export function MessageThread({
   contact,
   messages,
   onMessagesLoaded,
+  onOlderMessagesLoaded,
   onNewMessage,
   onUpdateMessage,
   onStatusChange,
@@ -166,6 +193,7 @@ export function MessageThread({
   onToggleContactPanel,
 }: MessageThreadProps) {
   const t = useTranslations("Inbox.messageThread");
+  const locale = useLocale();
   const tTimer = useTranslations("Inbox.sessionTimer");
   const tQuote = useTranslations("Inbox.replyQuote");
 
@@ -173,9 +201,45 @@ export function MessageThread({
   const { getPresence, getRow, now } = usePresence();
   const [loading, setLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const [olderPages, setOlderPages] = useState<{
+    conversationId: string;
+    hasOlder: boolean;
+  } | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profilesVersion, setProfilesVersion] = useState(0);
   const [reactions, setReactions] = useState<MessageReaction[]>([]);
+  const [sentTemplates, setSentTemplates] = useState<MessageTemplate[]>([]);
+  const sentTemplateNames = useMemo(
+    () => templateNamesInMessages(messages).join("\n"),
+    [messages],
+  );
+  useEffect(() => {
+    if (!sentTemplateNames) return;
+
+    const supabase = createClient();
+    let cancelled = false;
+
+    (async () => {
+      const { data, error } = await supabase
+        .from("message_templates")
+        .select("*")
+        .in("name", sentTemplateNames.split("\n"));
+
+      if (cancelled) return;
+      if (error) {
+        console.error("Failed to fetch sent templates:", error);
+        return;
+      }
+      setSentTemplates((data as MessageTemplate[]) ?? []);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [sentTemplateNames]);
   // Purely visual spin state for the manual-refresh button. The actual
   // refetch is fire-and-forget through `onRefresh` (which bumps the
   // parent's resyncToken); the 700ms spin is just feedback so the click
@@ -230,7 +294,7 @@ export function MessageThread({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [profilesVersion]);
 
   // 24-hour session timer
   const sessionInfo = useMemo(() => {
@@ -273,6 +337,8 @@ export function MessageThread({
 
   const conversationId = conversation?.id;
   const hasUnread = (conversation?.unread_count ?? 0) > 0;
+  const hasOlderMessages =
+    !!olderPages && olderPages.conversationId === conversationId && olderPages.hasOlder;
 
   const mediaMessageId =
     openMedia && openMedia.conversationId === conversationId
@@ -304,14 +370,21 @@ export function MessageThread({
         .from("messages")
         .select("*")
         .eq("conversation_id", conversationId)
-        .order("created_at", { ascending: true });
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .limit(MESSAGE_PAGE_SIZE);
 
       if (cancelled) return;
 
       if (error) {
         console.error("Failed to fetch messages:", error);
       } else {
-        onMessagesLoadedRef.current(data ?? []);
+        const newestPage = ((data ?? []) as Message[]).slice().reverse();
+        setOlderPages({
+          conversationId,
+          hasOlder: newestPage.length === MESSAGE_PAGE_SIZE,
+        });
+        onMessagesLoadedRef.current(newestPage, conversationId);
       }
 
       if (!cancelled) setLoading(false);
@@ -325,6 +398,111 @@ export function MessageThread({
     // realtime is best-effort and any message events sent while the WS
     // was disconnected or throttled are otherwise lost.
   }, [conversationId, resyncToken]);
+
+  const loadOlderMessages = useCallback(async () => {
+    const oldest = messages.find((m) => !isTempMessage(m));
+    if (!conversationId || !oldest || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const { data, error } = await fetchOlderMessagePage(
+        createClient(),
+        conversationId,
+        oldest,
+        MESSAGE_PAGE_SIZE,
+      );
+      if (error) {
+        console.error("Failed to fetch older messages:", error);
+        toast.error(t("loadOlderFailed"));
+        return;
+      }
+      const olderPage = ((data ?? []) as Message[]).slice().reverse();
+      setOlderPages({
+        conversationId,
+        hasOlder: olderPage.length === MESSAGE_PAGE_SIZE,
+      });
+      const knownIds = new Set(messages.map((m) => m.id));
+      const el = scrollRef.current;
+      if (el && olderPage.some((m) => !knownIds.has(m.id))) {
+        scrollAnchorRef.current = {
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+        };
+      }
+      onOlderMessagesLoaded?.(olderPage);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [conversationId, loadingOlder, messages, onOlderMessagesLoaded, t]);
+
+  // Search inside this chat. Both hold the conversation they belong to, so
+  // switching threads ends the search (same approach as `openMedia`).
+  const [searchIn, setSearchIn] = useState<string | null>(null);
+  const [searchHit, setSearchHit] = useState<{
+    conversationId: string;
+    messageId: string;
+  } | null>(null);
+  const [loadingHit, setLoadingHit] = useState(false);
+  const hitRunRef = useRef(0);
+  const searchOpen = !!conversationId && searchIn === conversationId;
+  const searchHitId =
+    searchOpen && searchHit?.conversationId === conversationId ? searchHit.messageId : null;
+
+  // A history load still running for the previous chat must not land here.
+  useEffect(
+    () => () => {
+      hitRunRef.current += 1;
+      setLoadingHit(false);
+    },
+    [conversationId],
+  );
+
+  const closeSearch = useCallback(() => {
+    hitRunRef.current += 1;
+    setLoadingHit(false);
+    setSearchIn(null);
+    setSearchHit(null);
+  }, []);
+
+  const showSearchHit = useCallback(
+    async (hit: Pick<Message, "id" | "created_at"> | null) => {
+      const run = ++hitRunRef.current;
+      setLoadingHit(false);
+      setSearchHit(hit && conversationId ? { conversationId, messageId: hit.id } : null);
+      if (!hit || !conversationId || messages.some((m) => m.id === hit.id)) return;
+
+      // The hit is older than what is loaded: fetch everything in between,
+      // so the thread never has a gap in it.
+      let oldest: Pick<Message, "id" | "created_at"> | undefined = messages.find(
+        (m) => !isTempMessage(m),
+      );
+      let older: Message[] = [];
+      let hasOlder = true;
+      setLoadingHit(true);
+      while (oldest && hasOlder && !older.some((m) => m.id === hit.id)) {
+        const { data, error } = await fetchOlderMessagePage(
+          createClient(),
+          conversationId,
+          oldest,
+          MESSAGE_PAGE_SIZE,
+        );
+        if (run !== hitRunRef.current) return;
+        if (error) {
+          console.error("Failed to fetch older messages:", error);
+          toast.error(t("loadOlderFailed"));
+          setLoadingHit(false);
+          return;
+        }
+        const page = ((data ?? []) as Message[]).slice().reverse();
+        older = [...page, ...older];
+        hasOlder = page.length === MESSAGE_PAGE_SIZE;
+        oldest = page[0];
+      }
+      setLoadingHit(false);
+      setOlderPages({ conversationId, hasOlder });
+      onOlderMessagesLoaded?.(older);
+    },
+    [conversationId, messages, onOlderMessagesLoaded, t],
+  );
 
   // Reactions fetch — pulls the current state from the DB. Kept separate
   // from the channel subscription below so a `resyncToken` bump just
@@ -468,18 +646,34 @@ export function MessageThread({
   }, [conversationId, hasUnread]);
 
   // Auto-scroll to bottom on new messages
-  useEffect(() => {
-    if (scrollRef.current) {
-      const el = scrollRef.current;
-      el.scrollTop = el.scrollHeight;
+  const seenMessagesRef = useRef<Message[] | null>(null);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const unchanged = seenMessagesRef.current === messages;
+    seenMessagesRef.current = messages;
+    const anchor = scrollAnchorRef.current;
+    scrollAnchorRef.current = null;
+    if (anchor) {
+      el.scrollTop = el.scrollHeight - anchor.scrollHeight + anchor.scrollTop;
+      return;
     }
-  }, [messages]);
+    // Stay on the search result: any update to the thread (a delivery tick,
+    // a refresh) would otherwise throw the reader back to the bottom.
+    if (searchHitId) {
+      document.getElementById(`msg-${searchHitId}`)?.scrollIntoView({ block: "center" });
+      return;
+    }
+    // Closing the search leaves the reader where they are.
+    if (unchanged) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, searchHitId]);
 
   const handleSend = useCallback(
     async (text: string, replyToId?: string) => {
       if (!conversation) return;
 
-      const tempId = `temp-${Date.now()}`;
+      const tempId = newTempMessageId();
 
       // Optimistic update — shows the message immediately with "sending" status
       const optimisticMsg: Message = {
@@ -521,10 +715,10 @@ export function MessageThread({
         // Success — the realtime INSERT event will replace the temp bubble
         // with the real DB row. If realtime hasn't arrived yet, at least
         // flip status to 'sent' so the UI stops showing "sending".
-        onUpdateMessage(tempId, { status: "sent" });
+        onUpdateMessage(tempId, confirmedSendUpdate(payload));
       } catch (err) {
         console.error("Failed to send message:", err);
-        const reason = err instanceof Error ? err.message : "network error";
+        const reason = err instanceof Error ? err.message : t("networkError");
         toast.error(t("sendFailed", { reason }));
         onUpdateMessage(tempId, { status: "failed" });
       }
@@ -541,10 +735,10 @@ export function MessageThread({
       // kinds use the caption as-is. Audio carries no caption.
       const contentText =
         payload.kind === "document"
-          ? payload.caption || payload.filename || "Document"
+          ? payload.caption || payload.filename || t("documentFallback")
           : payload.caption;
 
-      const tempId = `temp-${Date.now()}`;
+      const tempId = newTempMessageId();
       const optimisticMsg: Message = {
         id: tempId,
         conversation_id: conversation.id,
@@ -581,15 +775,15 @@ export function MessageThread({
           toast.error(t("sendFailed", { reason }));
           onUpdateMessage(tempId, { status: "failed" });
           // The upload never reached the recipient — GC the orphaned
-          // object rather than leaving it in the public bucket forever.
+          // object rather than leaving it in the bucket forever.
           void deleteAccountMedia(CHAT_MEDIA_BUCKET, payload.path).catch(() => {});
           return;
         }
 
-        onUpdateMessage(tempId, { status: "sent" });
+        onUpdateMessage(tempId, confirmedSendUpdate(data));
       } catch (err) {
         console.error("Failed to send media:", err);
-        const reason = err instanceof Error ? err.message : "network error";
+        const reason = err instanceof Error ? err.message : t("networkError");
         toast.error(t("sendFailed", { reason }));
         onUpdateMessage(tempId, { status: "failed" });
         void deleteAccountMedia(CHAT_MEDIA_BUCKET, payload.path).catch(() => {});
@@ -602,7 +796,7 @@ export function MessageThread({
     async (payload: InteractiveMessagePayload, replyToId?: string) => {
       if (!conversation) return;
 
-      const tempId = `temp-${Date.now()}`;
+      const tempId = newTempMessageId();
       // Optimistic bubble — renders the buttons/list immediately via the
       // interactive_payload, same as the persisted row will.
       const optimisticMsg: Message = {
@@ -640,10 +834,10 @@ export function MessageThread({
           return;
         }
 
-        onUpdateMessage(tempId, { status: "sent" });
+        onUpdateMessage(tempId, confirmedSendUpdate(data));
       } catch (err) {
         console.error("Failed to send interactive message:", err);
-        const reason = err instanceof Error ? err.message : "network error";
+        const reason = err instanceof Error ? err.message : t("networkError");
         toast.error(t("sendFailed", { reason }));
         onUpdateMessage(tempId, { status: "failed" });
       }
@@ -656,14 +850,22 @@ export function MessageThread({
       if (!conversation) return;
 
       const supabase = createClient();
-      await supabase
+      // `.select()` because a write RLS refuses comes back as zero rows, not
+      // as an error; the list must not show a chat as done when it isn't.
+      const { data, error } = await supabase
         .from("conversations")
         .update({ status })
-        .eq("id", conversation.id);
+        .eq("id", conversation.id)
+        .select("id");
+      if (error || !data?.length) {
+        if (error) console.error("Failed to update status:", error.message);
+        toast.error(t("statusUpdateFailed"));
+        return;
+      }
 
       onStatusChange(conversation.id, status);
     },
-    [conversation, onStatusChange]
+    [conversation, onStatusChange, t]
   );
 
   const handleOpenTemplates = useCallback(() => {
@@ -682,7 +884,7 @@ export function MessageThread({
       if (!conversation) return;
 
       const renderedBody = renderTemplateBody(template.body_text, values.body);
-      const tempId = `temp-${Date.now()}`;
+      const tempId = newTempMessageId();
 
       const optimisticMsg: Message = {
         id: tempId,
@@ -690,6 +892,7 @@ export function MessageThread({
         sender_type: "agent",
         content_type: "template",
         content_text: renderedBody,
+        media_url: templateHeaderMediaUrl(template) ?? undefined,
         template_name: template.name,
         status: "sending",
         created_at: new Date().toISOString(),
@@ -729,10 +932,10 @@ export function MessageThread({
           return;
         }
 
-        onUpdateMessage(tempId, { status: "sent" });
+        onUpdateMessage(tempId, confirmedSendUpdate(payload));
       } catch (err) {
         console.error("Failed to send template:", err);
-        const reason = err instanceof Error ? err.message : "network error";
+        const reason = err instanceof Error ? err.message : t("networkError");
         toast.error(t("sendTemplateFailed", { reason }));
         onUpdateMessage(tempId, { status: "failed" });
       }
@@ -772,9 +975,9 @@ export function MessageThread({
     (m: Message): string => {
       const isAgentMsg =
         m.sender_type === "agent" || m.sender_type === "bot";
-      return isAgentMsg ? "You" : contactDisplayName;
+      return isAgentMsg ? t("you") : contactDisplayName;
     },
-    [contactDisplayName],
+    [contactDisplayName, t],
   );
 
   const handleStartReply = useCallback(
@@ -811,26 +1014,13 @@ export function MessageThread({
       // stale closure. Snapshot stored for rollback on POST failure.
       setReactions((prev) => {
         snapshot = prev;
-        const own = prev.find(
-          (r) =>
-            r.message_id === messageId &&
-            r.actor_type === "agent" &&
-            r.actor_id === userId,
-        );
-        if (emoji === "") return own ? prev.filter((r) => r !== own) : prev;
-        if (own) return prev.map((r) => (r === own ? { ...own, emoji } : r));
-        return [
-          ...prev,
-          {
-            id: `temp-${Date.now()}`,
-            message_id: messageId,
-            conversation_id: convId,
-            actor_type: "agent",
-            actor_id: userId,
-            emoji,
-            created_at: new Date().toISOString(),
-          },
-        ];
+        return withBusinessReaction(prev, {
+          messageId,
+          conversationId: convId,
+          userId,
+          emoji,
+          now: new Date(),
+        });
       });
 
       try {
@@ -844,7 +1034,7 @@ export function MessageThread({
           throw new Error(payload?.error || `HTTP ${res.status}`);
         }
       } catch (err) {
-        const reason = err instanceof Error ? err.message : "network error";
+        const reason = err instanceof Error ? err.message : t("networkError");
         toast.error(t("reactionFailed", { reason }));
         setReactions(snapshot);
       }
@@ -857,10 +1047,12 @@ export function MessageThread({
       if (!conversation) return;
 
       const supabase = createClient();
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("conversations")
         .update({ assigned_agent_id: agentId })
-        .eq("id", conversation.id);
+        .eq("id", conversation.id)
+        .select("assigned_agent_id")
+        .single();
 
       if (error) {
         console.error("Failed to update assignment:", error);
@@ -868,7 +1060,16 @@ export function MessageThread({
         return;
       }
 
-      onAssignChange(conversation.id, agentId);
+      const { assignedAgentId, rejected } = resolveAssignmentResult(
+        agentId,
+        data?.assigned_agent_id,
+      );
+      if (rejected) {
+        toast.error(t("assigneeNoLongerMember"));
+        setProfilesVersion((v) => v + 1);
+      }
+
+      onAssignChange(conversation.id, assignedAgentId);
     },
     [conversation, onAssignChange, t],
   );
@@ -897,6 +1098,7 @@ export function MessageThread({
   const currentStatus = STATUS_OPTIONS.find(
     (s) => s.value === conversation.status
   );
+  const isClosed = conversation.status === "closed";
   const assignedAgentId = conversation.assigned_agent_id ?? null;
   const currentAssignee = profiles.find((p) => p.user_id === assignedAgentId);
   const assignLabel = assignedAgentId
@@ -914,8 +1116,10 @@ export function MessageThread({
     // Issue #257.
     <div className={cn("flex min-w-0 flex-1 flex-col", DOODLE_BG_CLASSES)}>
       {/* Header — solid card surface sits on top of the doodle so the
-          name/avatar/dropdowns stay legible. */}
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-3 sm:px-4">
+          name/avatar/dropdowns stay legible. A container, because the
+          columns around the thread decide its width, not the viewport:
+          labels give way before the customer's name does. */}
+      <div className="@container flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           {/* Back-to-list button — mobile only. Hidden on lg+ where the
               conversation list is always visible next to the thread. */}
@@ -936,14 +1140,19 @@ export function MessageThread({
             <h2 className="truncate text-sm font-semibold text-foreground">{displayName}</h2>
             <p className="truncate text-xs text-muted-foreground">
               {contactHandle(contact)}
+              {sessionInfo.remaining && (
+                <span className={cn("@2xl:hidden", sessionInfo.expired && "text-red-400")}>
+                  {` · ${sessionInfo.remaining}`}
+                </span>
+              )}
             </p>
           </div>
-          {/* Session timer badge — hidden on the narrowest phones so
-              the name + back arrow keep their room. */}
+          {/* Session timer badge — joins the line under the name when the
+              header is narrow. */}
           <Badge
             variant="outline"
             className={cn(
-              "ml-1 hidden gap-1 border-border text-[10px] sm:inline-flex sm:ml-2",
+              "ml-2 hidden shrink-0 gap-1 border-border text-[10px] @2xl:inline-flex",
               sessionInfo.expired ? "text-red-400" : "text-primary"
             )}
           >
@@ -980,6 +1189,20 @@ export function MessageThread({
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => (searchOpen ? closeSearch() : setSearchIn(conversation.id))}
+            aria-label={t("searchChat")}
+            title={t("searchChat")}
+            aria-pressed={searchOpen}
+            className={cn(
+              "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground",
+              searchOpen ? "text-primary" : "text-muted-foreground",
+            )}
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+
           {/* Manual refresh — forces a refetch of the messages + the
               conversation list (the parent bumps its resyncToken). Useful
               when realtime missed an event or the agent just wants to be
@@ -1001,6 +1224,22 @@ export function MessageThread({
               />
             </button>
           )}
+
+          {/* One click to finish a chat, or bring it back. */}
+          <button
+            type="button"
+            onClick={() => handleStatusChange(isClosed ? "open" : "closed")}
+            aria-label={isClosed ? t("reopen") : t("markDone")}
+            title={isClosed ? t("reopen") : t("markDone")}
+            className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border border-border px-2 text-xs text-foreground hover:bg-muted"
+          >
+            {isClosed ? (
+              <RotateCcw className="h-3.5 w-3.5" />
+            ) : (
+              <CircleCheck className="h-3.5 w-3.5 text-primary" />
+            )}
+            <span className="hidden @3xl:inline">{isClosed ? t("reopen") : t("markDone")}</span>
+          </button>
 
           {/* Status dropdown */}
           <DropdownMenu>
@@ -1030,13 +1269,14 @@ export function MessageThread({
           {/* Assign dropdown */}
           <DropdownMenu>
             <DropdownMenuTrigger
+              title={assignLabel}
               className={cn(
                 "inline-flex items-center justify-center h-7 gap-1 px-2 text-xs rounded-md hover:bg-muted",
                 assignedAgentId ? "text-primary" : "text-muted-foreground"
               )}
             >
               <UserPlus className="h-3 w-3" />
-              <span className="hidden sm:inline">{assignLabel}</span>
+              <span className="hidden max-w-32 truncate @xl:inline">{assignLabel}</span>
               <ChevronDown className="h-3 w-3" />
             </DropdownMenuTrigger>
             <DropdownMenuContent
@@ -1094,6 +1334,16 @@ export function MessageThread({
         </div>
       </div>
 
+      {searchOpen && (
+        <ThreadSearch
+          key={conversation.id}
+          conversationId={conversation.id}
+          onHit={(hit) => void showSearchHit(hit)}
+          loadingHit={loadingHit}
+          onClose={closeSearch}
+        />
+      )}
+
       {/* Messages Area */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4">
         {loading ? (
@@ -1109,12 +1359,24 @@ export function MessageThread({
           </div>
         ) : (
           <div className="space-y-4">
+            {hasOlderMessages && onOlderMessagesLoaded && (
+              <div className="flex justify-center">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void loadOlderMessages()}
+                  disabled={loadingOlder}
+                >
+                  {loadingOlder ? t("loadingOlder") : t("loadOlder")}
+                </Button>
+              </div>
+            )}
             {messageGroups.map((group) => (
               <div key={group.date}>
                 {/* Date separator */}
                 <div className="mb-4 flex items-center justify-center">
                   <span className="rounded-full bg-muted px-3 py-1 text-[10px] font-medium text-muted-foreground">
-                    {formatDateSeparator(group.date, t)}
+                    {formatDateSeparator(group.date, t, locale)}
                   </span>
                 </div>
                 {/* Messages */}
@@ -1133,35 +1395,42 @@ export function MessageThread({
                         }
                       : null;
                     const msgReactions = reactionsByMessageId.get(msg.id);
-                    // Toggle is computed at the call site — `msgReactions`
-                    // and `user?.id` are already in scope, no extra hook.
+                    // Toggle is computed at the call site — no extra hook.
                     const handlePillToggle = (emoji: string) => {
-                      const own = msgReactions?.find(
-                        (r) =>
-                          r.actor_type === "agent" &&
-                          r.actor_id === user?.id,
-                      );
-                      const next = own?.emoji === emoji ? "" : emoji;
+                      const current = businessReactionOn(msgReactions, msg.id);
+                      const next = current?.emoji === emoji ? "" : emoji;
                       void postReaction(msg.id, next);
                     };
                     return (
-                      <MessageActions
+                      <div
                         key={msg.id}
-                        message={msg}
-                        onReply={() => handleStartReply(msg)}
-                        onReact={(emoji) => {
-                          if (emoji) void postReaction(msg.id, emoji);
-                        }}
+                        id={`msg-${msg.id}`}
+                        className={cn(
+                          "rounded-lg",
+                          msg.id === searchHitId && "bg-primary/15 ring-4 ring-primary/15",
+                        )}
                       >
-                        <MessageBubble
+                        <MessageActions
                           message={msg}
-                          reply={reply}
-                          reactions={msgReactions}
-                          currentUserId={user?.id}
-                          onToggleReaction={handlePillToggle}
-                          onOpenMedia={handleMediaChange}
-                        />
-                      </MessageActions>
+                          onReply={() => handleStartReply(msg)}
+                          onReact={(emoji) => {
+                            if (emoji) void postReaction(msg.id, emoji);
+                          }}
+                        >
+                          <MessageBubble
+                            message={msg}
+                            template={
+                              msg.content_type === "template"
+                                ? matchMessageTemplate(msg, sentTemplates)
+                                : null
+                            }
+                            reply={reply}
+                            reactions={msgReactions}
+                            onToggleReaction={handlePillToggle}
+                            onOpenMedia={handleMediaChange}
+                          />
+                        </MessageActions>
+                      </div>
                     );
                   })}
                 </div>
@@ -1191,9 +1460,19 @@ export function MessageThread({
       <MessageComposer
         conversationId={conversation.id}
         sessionExpired={sessionInfo.expired}
-        onSend={handleSend}
-        onSendMedia={handleSendMedia}
-        onSendInteractive={handleSendInteractive}
+        // Sending ends a search, so the new message scrolls into view.
+        onSend={(...args) => {
+          closeSearch();
+          return handleSend(...args);
+        }}
+        onSendMedia={(...args) => {
+          closeSearch();
+          return handleSendMedia(...args);
+        }}
+        onSendInteractive={(...args) => {
+          closeSearch();
+          return handleSendInteractive(...args);
+        }}
         onOpenTemplates={handleOpenTemplates}
         replyTo={replyTo}
         onClearReply={() => setReplyTo(null)}
@@ -1202,7 +1481,10 @@ export function MessageThread({
       <TemplatePicker
         open={templateModalOpen}
         onOpenChange={setTemplateModalOpen}
-        onSelect={handleSendTemplate}
+        onSelect={(...args) => {
+          closeSearch();
+          return handleSendTemplate(...args);
+        }}
       />
 
       {/* Full-size viewer for the thread's images/videos. Renders nothing

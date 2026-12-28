@@ -3,10 +3,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   ForbiddenError,
   UnauthorizedError,
-  requireRole,
   toErrorResponse,
 } from '@/lib/auth/account'
-import { decrypt } from '@/lib/whatsapp/encryption'
 import { submitMessageTemplate } from '@/lib/whatsapp/meta-api'
 import {
   validateTemplatePayload,
@@ -15,15 +13,19 @@ import {
 import { buildMetaTemplatePayload } from '@/lib/whatsapp/template-components'
 import { ensureMediaHeaderHandle } from '@/lib/whatsapp/template-header-handle'
 import { normalizeStatus } from '@/lib/whatsapp/template-status-normalize'
+import {
+  isTemplatesDryRun,
+  loadWabaCredentials,
+  readTemplatePayload,
+  requireTemplateAdmin,
+  templatePayloadColumns,
+} from '@/lib/whatsapp/template-route-helpers'
+import { getT } from '@/lib/i18n/translate'
 
-/**
- * Shared upsert payload builder — both the Meta-failure path and the
- * Meta-success path write nearly identical rows; dropping the shared
- * fields here means adding a column later only touches one spot.
- */
-function buildUpsertRow(
+const t = getT('Api')
+
+function buildTemplateRow(
   accountId: string,
-  userId: string,
   payload: TemplatePayload,
   extras: {
     status: 'DRAFT' | string
@@ -36,21 +38,10 @@ function buildUpsertRow(
     // of migration 017. Without this an INSERT throws on the
     // not-null constraint.
     account_id: accountId,
-    // Original author — kept as audit only. The unique index is
-    // still on (user_id, name, language) — see the upsert helper
-    // for the cross-teammate dedup follow-up.
-    user_id: userId,
     name: payload.name,
     category: payload.category,
     language: payload.language,
-    header_type: payload.header_type ?? null,
-    header_content: payload.header_content ?? null,
-    header_media_url: payload.header_media_url ?? null,
-    header_handle: payload.header_handle ?? null,
-    body_text: payload.body_text,
-    footer_text: payload.footer_text ?? null,
-    buttons: payload.buttons ?? null,
-    sample_values: payload.sample_values ?? null,
+    ...templatePayloadColumns(payload),
     status: extras.status,
     meta_template_id: extras.metaTemplateId,
     submission_error: extras.submissionError,
@@ -61,18 +52,49 @@ function buildUpsertRow(
   }
 }
 
-async function upsertTemplateRow(
+type ExistingTemplate = {
+  id: string
+  status: string | null
+  meta_template_id: string | null
+}
+
+function isUnsubmittedDraft(existing: ExistingTemplate) {
+  return existing.meta_template_id === null && (existing.status ?? 'DRAFT') === 'DRAFT'
+}
+
+async function findExistingTemplate(
   supabase: SupabaseClient,
-  row: ReturnType<typeof buildUpsertRow>,
+  accountId: string,
+  payload: TemplatePayload,
 ) {
-  // TODO(account-sharing): conflict target is still scoped to
-  // user_id. Once a follow-up migration drops the legacy unique
-  // index on (user_id, name, language) and adds (account_id,
-  // name, language), switch `onConflict` here so two teammates
-  // can't shadow each other's same-named template.
   return supabase
     .from('message_templates')
-    .upsert(row, { onConflict: 'user_id,name,language' })
+    .select('id, status, meta_template_id')
+    .eq('account_id', accountId)
+    .eq('name', payload.name)
+    .eq('language', payload.language)
+    .maybeSingle<ExistingTemplate>()
+}
+
+async function saveTemplateRow(
+  supabase: SupabaseClient,
+  existingDraftId: string | null,
+  userId: string,
+  row: ReturnType<typeof buildTemplateRow>,
+) {
+  if (existingDraftId) {
+    return supabase
+      .from('message_templates')
+      .update(row)
+      .eq('id', existingDraftId)
+      .eq('account_id', row.account_id)
+      .is('meta_template_id', null)
+      .select()
+      .single()
+  }
+  return supabase
+    .from('message_templates')
+    .insert({ ...row, user_id: userId })
     .select()
     .single()
 }
@@ -81,7 +103,8 @@ async function upsertTemplateRow(
  * Submit a template to Meta for approval AND persist it locally.
  *
  * Auth → fetch whatsapp_config → validate → (DRY_RUN short-circuit) →
- * POST to Meta → upsert local row by (user_id, name, language) with
+ * POST to Meta → insert the local row, or update the caller's own
+ * unsubmitted DRAFT, with
  * status, meta_template_id, sample_values, last_submitted_at.
  *
  * When WHATSAPP_TEMPLATES_DRY_RUN=true, we skip the network call and
@@ -93,26 +116,20 @@ async function upsertTemplateRow(
  */
 export async function POST(request: Request) {
   try {
-    // Message templates are settings-class data: `canEditSettings` and the
-    // message_templates_insert/update RLS policies (migration 017) both
-    // require 'admin'. Resolving account_id off the profile only proved
-    // membership, so a viewer or agent could push a template to Meta for
-    // approval — an external side effect RLS can't roll back — before the
-    // local upsert was refused.
-    const { supabase, accountId, userId } = await requireRole('admin')
+    // Admin-only, checked before Meta is called: RLS can't undo a submission.
+    const auth = await requireTemplateAdmin()
+    if (!auth.ok) return auth.response
+    const { supabase, accountId, userId } = auth.ctx
 
-    let payload: TemplatePayload
-    try {
-      payload = (await request.json()) as TemplatePayload
-    } catch {
-      return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 })
-    }
+    const body = await readTemplatePayload(request)
+    if (!body.ok) return body.response
+    const payload = body.payload
 
     if (payload.category === 'Authentication') {
       return NextResponse.json(
         {
           error:
-            'AUTHENTICATION templates are not yet supported here — create them in Meta WhatsApp Manager and use "Sync from Meta".',
+            t('templates.authNotSupported'),
         },
         { status: 400 },
       )
@@ -122,14 +139,33 @@ export async function POST(request: Request) {
       validateTemplatePayload(payload)
     } catch (e) {
       return NextResponse.json(
-        { error: e instanceof Error ? e.message : 'Validation failed.' },
+        { error: e instanceof Error ? e.message : t('templates.validationFailed') },
         { status: 400 },
       )
     }
 
-    const dryRun =
-      process.env.WHATSAPP_TEMPLATES_DRY_RUN === 'true' ||
-      process.env.WHATSAPP_TEMPLATES_DRY_RUN === '1'
+    const { data: existing, error: existingErr } = await findExistingTemplate(
+      supabase,
+      accountId,
+      payload,
+    )
+    if (existingErr) {
+      return NextResponse.json({ error: t('templates.submitFailed') }, { status: 500 })
+    }
+    if (existing && !isUnsubmittedDraft(existing)) {
+      return NextResponse.json(
+        {
+          error: t('templates.alreadyExists', {
+            name: payload.name,
+            language: payload.language,
+          }),
+        },
+        { status: 409 },
+      )
+    }
+    const existingDraftId = existing?.id ?? null
+
+    const dryRun = isTemplatesDryRun()
 
     let metaTemplateId: string
     let metaStatus: string
@@ -138,31 +174,9 @@ export async function POST(request: Request) {
       metaTemplateId = `dry-run-${crypto.randomUUID()}`
       metaStatus = 'PENDING'
     } else {
-      const { data: config, error: configError } = await supabase
-        .from('whatsapp_config')
-        .select('*')
-        .eq('account_id', accountId)
-        .single()
-      if (configError || !config) {
-        return NextResponse.json(
-          {
-            error:
-              'WhatsApp not configured. Connect your WhatsApp Business account in Settings first.',
-          },
-          { status: 400 },
-        )
-      }
-      if (!config.waba_id) {
-        return NextResponse.json(
-          {
-            error:
-              'WABA (WhatsApp Business Account) ID missing. Re-connect your account in Settings.',
-          },
-          { status: 400 },
-        )
-      }
-
-      const accessToken = decrypt(config.access_token)
+      const creds = await loadWabaCredentials(supabase, accountId)
+      if (!creds.ok) return creds.response
+      const { wabaId, accessToken } = creds
 
       // Media headers (image/video/document) need a Resumable-Upload
       // handle (Meta rejects a plain URL at creation). Derive it from
@@ -170,10 +184,10 @@ export async function POST(request: Request) {
       // an actionable message (missing META_APP_ID, unreachable URL,
       // wrong type/size).
       try {
-        await ensureMediaHeaderHandle(payload, accessToken)
+        await ensureMediaHeaderHandle(payload, accessToken, accountId)
       } catch (e) {
         return NextResponse.json(
-          { error: e instanceof Error ? e.message : 'Header media upload failed.' },
+          { error: e instanceof Error ? e.message : t('templates.headerUploadFailed') },
           { status: 400 },
         )
       }
@@ -181,19 +195,21 @@ export async function POST(request: Request) {
       const metaPayload = buildMetaTemplatePayload(payload)
       try {
         const meta = await submitMessageTemplate({
-          wabaId: config.waba_id,
+          wabaId,
           accessToken,
           payload: metaPayload,
         })
         metaTemplateId = meta.id
         metaStatus = meta.status
       } catch (e) {
-        const message = e instanceof Error ? e.message : 'Meta submit failed.'
+        const message = e instanceof Error ? e.message : t('templates.metaSubmitFailed')
         // Persist the failure so the user can retry; row stays DRAFT
         // until they fix and re-submit.
-        await upsertTemplateRow(
+        await saveTemplateRow(
           supabase,
-          buildUpsertRow(accountId, userId, payload, {
+          existingDraftId,
+          userId,
+          buildTemplateRow(accountId, payload, {
             status: 'DRAFT',
             metaTemplateId: null,
             submissionError: message,
@@ -203,7 +219,7 @@ export async function POST(request: Request) {
         return NextResponse.json(
           {
             error: isRateLimit
-              ? 'Meta rate limit hit (100 template creates per hour). Try again later.'
+              ? t('templates.rateLimit')
               : message,
           },
           { status: isRateLimit ? 429 : 502 },
@@ -211,22 +227,24 @@ export async function POST(request: Request) {
       }
     }
 
-    const { data: row, error: upsertErr } = await upsertTemplateRow(
+    const { data: row, error: saveErr } = await saveTemplateRow(
       supabase,
-      buildUpsertRow(accountId, userId, payload, {
+      existingDraftId,
+      userId,
+      buildTemplateRow(accountId, payload, {
         status: normalizeStatus(metaStatus),
         metaTemplateId,
         submissionError: null,
       }),
     )
 
-    if (upsertErr) {
+    if (saveErr) {
       // The submit succeeded on Meta's side but we failed to persist
       // locally. That's a data-drift state — surface the meta_template_id
       // so the user can recover via "Sync from Meta".
       return NextResponse.json(
         {
-          error: `Submitted to Meta but failed to save locally: ${upsertErr.message}. Run "Sync from Meta" to recover.`,
+          error: t('templates.submittedSaveFailed', { message: saveErr.message }),
           meta_template_id: metaTemplateId,
         },
         { status: 500 },
@@ -253,7 +271,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         error:
-          error instanceof Error ? error.message : 'Failed to submit template.',
+          error instanceof Error ? error.message : t('templates.submitFailed'),
       },
       { status: 500 },
     )

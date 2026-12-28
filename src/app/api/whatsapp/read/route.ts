@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server';
 import { requireRole, toErrorResponse } from '@/lib/auth/account';
+// The access token is hidden from the caller's own client (migration 074),
+// so the config read goes through the service role, scoped by account_id.
+import { supabaseAdmin } from '@/lib/flows/admin-client';
 import { markMessageRead } from '@/lib/whatsapp/meta-api';
 import { decrypt } from '@/lib/whatsapp/encryption';
 import {
@@ -74,7 +77,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ marked: false });
     }
 
-    const { data: config } = await supabase
+    const { data: config } = await supabaseAdmin()
       .from('whatsapp_config')
       .select('phone_number_id, access_token')
       .eq('account_id', accountId)

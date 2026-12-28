@@ -1,10 +1,11 @@
-import type { SupabaseClient } from '@supabase/supabase-js'
 import { decrypt } from '@/lib/whatsapp/encryption'
+import { supabaseAdmin } from '@/lib/flows/admin-client'
 import type { AiConfig } from './types'
 
 interface AiConfigRow {
-  provider: 'openai' | 'anthropic'
+  provider: 'openai' | 'anthropic' | 'openai_compatible'
   model: string
+  base_url: string | null
   api_key: string
   system_prompt: string | null
   is_active: boolean
@@ -15,7 +16,7 @@ interface AiConfigRow {
 }
 
 const CONFIG_COLUMNS =
-  'provider, model, api_key, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, embeddings_api_key'
+  'provider, model, base_url, api_key, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, embeddings_api_key'
 
 /**
  * Load and decrypt the account's AI config for *use* (draft or
@@ -24,17 +25,13 @@ const CONFIG_COLUMNS =
  * treat identically. Throws only if the stored key can't be decrypted
  * (mismatched `ENCRYPTION_KEY`), so that distinct failure surfaces
  * rather than looking like "not configured".
- *
- * Works with any client: pass the RLS-scoped SSR client from a
- * dashboard route, or the service-role admin client from the webhook.
  */
 export async function loadAiConfig(
-  db: SupabaseClient,
   accountId: string,
   opts: { requireActive?: boolean } = {},
 ): Promise<AiConfig | null> {
   const { requireActive = true } = opts
-  const { data, error } = await db
+  const { data, error } = await supabaseAdmin()
     .from('ai_configs')
     .select(CONFIG_COLUMNS)
     .eq('account_id', accountId)
@@ -72,6 +69,7 @@ export async function loadAiConfig(
   return {
     provider: row.provider,
     model: row.model,
+    baseUrl: row.base_url,
     apiKey: decrypt(row.api_key),
     systemPrompt: row.system_prompt,
     isActive: row.is_active,
@@ -94,10 +92,9 @@ export async function loadAiConfig(
  * lexical-only and reporting success.
  */
 export async function loadEmbeddingsKey(
-  db: SupabaseClient,
   accountId: string,
 ): Promise<{ key: string | null; corrupt: boolean }> {
-  const { data, error } = await db
+  const { data, error } = await supabaseAdmin()
     .from('ai_configs')
     .select('embeddings_api_key')
     .eq('account_id', accountId)

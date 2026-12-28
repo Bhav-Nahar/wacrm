@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { supabaseAdmin } from '@/lib/flows/admin-client'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import { decrypt } from '@/lib/whatsapp/encryption'
@@ -15,6 +16,9 @@ import {
   rateLimitResponse,
   RATE_LIMITS,
 } from '@/lib/rate-limit'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('Api')
 
 interface BroadcastResult {
   phone: string
@@ -107,7 +111,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            'Provide either `recipients` (preferred) or `phone_numbers` — must be a non-empty array',
+            t('broadcast.recipientsRequired'),
         },
         { status: 400 }
       )
@@ -115,12 +119,12 @@ export async function POST(request: Request) {
 
     if (!template_name) {
       return NextResponse.json(
-        { error: 'template_name is required' },
+        { error: t('broadcast.templateNameRequired') },
         { status: 400 }
       )
     }
 
-    const { data: config, error: configError } = await supabase
+    const { data: config, error: configError } = await supabaseAdmin()
       .from('whatsapp_config')
       .select('*')
       .eq('account_id', accountId)
@@ -130,7 +134,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            'WhatsApp not configured. Please set up your WhatsApp integration first.',
+            t('common.whatsappNotConfiguredSetup'),
         },
         { status: 400 }
       )
@@ -153,7 +157,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            'Template row is malformed locally — run "Sync from Meta" in Settings to repair it before broadcasting.',
+            t('broadcast.templateMalformed'),
         },
         { status: 500 },
       )
@@ -171,7 +175,7 @@ export async function POST(request: Request) {
         results.push({
           phone: recipient.phone,
           status: 'failed',
-          error: 'Invalid phone number format',
+          error: t('broadcast.invalidPhoneFormat'),
         })
         failedCount++
         continue
@@ -189,6 +193,7 @@ export async function POST(request: Request) {
             phoneNumberId: config.phone_number_id,
             accessToken,
             to: variant,
+            accountId,
             templateName: template_name,
             language: resolvedTemplate.language,
             template: templateRow ?? undefined,
@@ -200,7 +205,7 @@ export async function POST(request: Request) {
           break
         } catch (error) {
           const errorMessage =
-            error instanceof Error ? error.message : 'Unknown error'
+            error instanceof Error ? error.message : t('common.unknownError')
           if (!isRecipientNotAllowedError(errorMessage)) {
             lastError = errorMessage
             break
@@ -225,7 +230,7 @@ export async function POST(request: Request) {
         results.push({
           phone: recipient.phone,
           status: 'failed',
-          error: lastError || 'Unknown error',
+          error: lastError || t('common.unknownError'),
         })
         failedCount++
       }

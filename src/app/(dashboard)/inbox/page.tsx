@@ -11,15 +11,28 @@ import {
 import type { Conversation, Message, Contact, ConversationStatus } from "@/types";
 import { useRealtime } from "@/hooks/use-realtime";
 import { ConversationList } from "@/components/inbox/conversation-list";
+import { parseInboxFilter } from "@/lib/inbox/inbox-filters";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
+import { NewConversationDialog } from "@/components/inbox/new-conversation-dialog";
 import { toast } from "sonner";
 import { WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
+import {
+  applyMessageUpdate,
+  applyRealtimeInsert,
+  mergeFetchedPage,
+  prependOlderMessages,
+} from "@/lib/inbox/optimistic-messages";
 
 // Remembers the agent's show/hide choice for the desktop contact panel
 // across reloads and sessions (device-scoped, like the theme prefs).
 const CONTACT_PANEL_STORAGE_KEY = "wacrm:inbox:contact-panel-open";
+
+// The width at which the contact panel fits beside the thread, matching the
+// `lg:` prefix on its wrapper below (Tailwind's `lg` is 64rem). Kept next to
+// the wrapper's breakpoint so the two can't quietly drift apart.
+const CONTACT_PANEL_MEDIA_QUERY = "(min-width: 64rem)";
 
 // `useSearchParams` (the `?c=<id>` deep link below) requires a Suspense
 // boundary or the production build bails to CSR and errors out. Thin
@@ -76,6 +89,23 @@ function InboxPageInner() {
     } catch {
       // localStorage can throw in private-browsing / sandboxed contexts.
     }
+  }, []);
+
+  /**
+   * Whether the viewport is wide enough to show the panel at all. The
+   * wrapper's `hidden lg:block` only hides it: below `lg` the sidebar still
+   * mounted and ran its deals / notes / tags fetches on every phone, for a
+   * panel nobody can see. Starts `true` to match the server render and
+   * reconciles after mount, for the same hydration reason as the flag above.
+   */
+  const [panelFits, setPanelFits] = useState(true);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia(CONTACT_PANEL_MEDIA_QUERY);
+    const apply = () => setPanelFits(mq.matches);
+    apply();
+    mq.addEventListener?.("change", apply);
+    return () => mq.removeEventListener?.("change", apply);
   }, []);
 
   const handleToggleContactPanel = useCallback(() => {
@@ -223,15 +253,7 @@ function InboxPageInner() {
           activeConversation &&
           newMsg.conversation_id === activeConversation.id
         ) {
-          setMessages((prev) => {
-            // Avoid duplicates
-            if (prev.some((m) => m.id === newMsg.id)) return prev;
-            // Replace optimistic message if it exists
-            const withoutOptimistic = prev.filter(
-              (m) => !m.id.startsWith("temp-")
-            );
-            return [...withoutOptimistic, newMsg];
-          });
+          setMessages((prev) => applyRealtimeInsert(prev, newMsg));
         }
 
         // Update conversation list preview. We need to know *synchronously*
@@ -450,6 +472,22 @@ function InboxPageInner() {
     [deepLinkConvId, activeConversation?.id]
   );
 
+  // Shows an edit from the contact panel in the list and header right away.
+  const handleContactUpdated = useCallback(
+    (contactId: string, changes: Partial<Contact>) => {
+      const patch = (conv: Conversation): Conversation =>
+        conv.contact?.id === contactId
+          ? { ...conv, contact: { ...conv.contact, ...changes } }
+          : conv;
+      setConversations((prev) => prev.map(patch));
+      setActiveConversation((prev) => (prev ? patch(prev) : prev));
+      setActiveContact((prev) =>
+        prev?.id === contactId ? { ...prev, ...changes } : prev,
+      );
+    },
+    [],
+  );
+
   const handleSelectConversation = useCallback(
     (conv: Conversation) => {
       // Re-clicking the already-active conversation would clear the
@@ -492,6 +530,37 @@ function InboxPageInner() {
     [activeConversation?.id, router]
   );
 
+  const [newConversationOpen, setNewConversationOpen] = useState(false);
+  const handleOpenNewConversation = useCallback(() => {
+    setNewConversationOpen(true);
+  }, []);
+
+  const handleConversationReady = useCallback(
+    async (convId: string) => {
+      const known = conversations.find((c) => c.id === convId);
+      if (known) {
+        handleSelectConversation(known);
+        return;
+      }
+      const supabase = createClient();
+      const { data, error } = await supabase
+        .from("conversations")
+        .select(CONVERSATION_SELECT)
+        .eq("id", convId)
+        .maybeSingle();
+      if (error || !data) {
+        toast.error(t("openConversationFailed"));
+        return;
+      }
+      const fetched = normalizeConversation(data);
+      setConversations((prev) =>
+        prev.some((c) => c.id === fetched.id) ? prev : [fetched, ...prev],
+      );
+      handleSelectConversation(fetched);
+    },
+    [conversations, handleSelectConversation, t],
+  );
+
   // Mobile "back" — deselect the conversation so the list pane comes
   // back. Also clears the ?c= param so a refresh lands on the list
   // instead of re-opening the thread the user just backed out of.
@@ -506,8 +575,15 @@ function InboxPageInner() {
   }, [router]);
 
 
-  const handleMessagesLoaded = useCallback((loaded: Message[]) => {
-    setMessages(loaded);
+  const handleMessagesLoaded = useCallback(
+    (loaded: Message[], conversationId: string) => {
+      setMessages((prev) => mergeFetchedPage(prev, loaded, conversationId));
+    },
+    [],
+  );
+
+  const handleOlderMessagesLoaded = useCallback((older: Message[]) => {
+    setMessages((prev) => prependOlderMessages(prev, older));
   }, []);
 
   const handleNewMessage = useCallback((msg: Message) => {
@@ -519,43 +595,61 @@ function InboxPageInner() {
 
   const handleUpdateMessage = useCallback(
     (id: string, updates: Partial<Message>) => {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === id ? { ...m, ...updates } : m))
-      );
+      setMessages((prev) => applyMessageUpdate(prev, id, updates));
     },
     []
   );
 
   const handleStatusChange = useCallback(
     (conversationId: string, status: ConversationStatus) => {
-      setConversations((prev) =>
-        prev.map((c) => (c.id === conversationId ? { ...c, status } : c))
-      );
-      if (activeConversation?.id === conversationId) {
-        setActiveConversation((prev) => (prev ? { ...prev, status } : prev));
-      }
+      const patch = (c: Conversation) =>
+        c.id === conversationId ? { ...c, status } : c;
+      setConversations((prev) => prev.map(patch));
+      // Checked against the thread open now, not when this was created: an
+      // Undo can arrive after the agent has moved to another chat.
+      setActiveConversation((prev) => (prev ? patch(prev) : prev));
     },
-    [activeConversation]
+    []
   );
 
   /**
-   * `e` shortcut — close the open thread from the keyboard. Same write
-   * the status dropdown in MessageThread performs; duplicated here (four
-   * lines) rather than threaded up through a callback prop, which would
-   * mean rendering the thread just to reach its handler.
+   * `e` shortcut — close the open thread from the keyboard. One stray key
+   * is enough to trigger it, so it always offers a way back.
    */
   const handleCloseActive = useCallback(() => {
     const conv = activeConversation;
     if (!conv || conv.status === "closed") return;
-    const supabase = createClient();
-    void supabase
-      .from("conversations")
-      .update({ status: "closed" })
-      .eq("id", conv.id)
-      .then(({ error }) => {
-        if (error) toast.error(t("closeFailed"));
+    const previous = conv.status;
+
+    // Shows the change at once and takes it back if it was not saved.
+    const save = async (status: ConversationStatus, fallback: ConversationStatus) => {
+      handleStatusChange(conv.id, status);
+      const { data, error } = await createClient()
+        .from("conversations")
+        .update({ status })
+        .eq("id", conv.id)
+        .select("id");
+      if (!error && data?.length) return true;
+      handleStatusChange(conv.id, fallback);
+      return false;
+    };
+
+    void save("closed", previous).then((closed) => {
+      if (!closed) {
+        toast.error(t("closeFailed"));
+        return;
+      }
+      toast.success(t("chatClosed"), {
+        duration: 8000,
+        action: {
+          label: t("undo"),
+          onClick: () =>
+            void save(previous, "closed").then((reopened) => {
+              if (!reopened) toast.error(t("undoFailed"));
+            }),
+        },
       });
-    handleStatusChange(conv.id, "closed");
+    });
   }, [activeConversation, handleStatusChange, t]);
 
   const handleAssignChange = useCallback(
@@ -604,7 +698,7 @@ function InboxPageInner() {
             thread can occupy the full width. Always visible on lg+. */}
         <div
           className={cn(
-            "flex h-full flex-1 lg:flex-none",
+            "flex h-full min-w-0 flex-1 lg:flex-none",
             hasActiveConv ? "hidden lg:flex" : "flex",
           )}
         >
@@ -615,6 +709,8 @@ function InboxPageInner() {
             onConversationsLoaded={handleConversationsLoaded}
             resyncToken={resyncToken}
             onCloseActive={handleCloseActive}
+            initialSelection={parseInboxFilter(searchParams.get("filter"))}
+            onNewConversation={handleOpenNewConversation}
           />
         </div>
 
@@ -639,6 +735,7 @@ function InboxPageInner() {
             contact={activeContact}
             messages={messages}
             onMessagesLoaded={handleMessagesLoaded}
+            onOlderMessagesLoaded={handleOlderMessagesLoaded}
             onNewMessage={handleNewMessage}
             onUpdateMessage={handleUpdateMessage}
             onStatusChange={handleStatusChange}
@@ -653,14 +750,23 @@ function InboxPageInner() {
 
         {/* Right panel: Contact sidebar — desktop only, and only when the
             agent hasn't collapsed it via the thread-header toggle (#258).
-            On mobile it's always hidden (the `lg:block` below), so the
+            Below `lg` it isn't rendered at all (`panelFits`), so the
             toggle — which is itself desktop-only — never affects it. */}
-        {contactPanelOpen && (
+        {contactPanelOpen && panelFits && (
           <div className="hidden lg:block">
-            <ContactSidebar contact={activeContact} />
+            <ContactSidebar
+              contact={activeContact}
+              onContactUpdated={handleContactUpdated}
+            />
           </div>
         )}
       </div>
+
+      <NewConversationDialog
+        open={newConversationOpen}
+        onOpenChange={setNewConversationOpen}
+        onConversationReady={handleConversationReady}
+      />
     </div>
   );
 }

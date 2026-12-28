@@ -22,7 +22,7 @@
   ],
   "type": "module",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "bin": {
     "wacrm-mcp": "./dist/index.js"
@@ -39,11 +39,21 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.18.0",
-    "zod": "^3.25.0"
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@types/node": "^20.19.0",
+    "@types/node": "^22.19.0",
     "typescript": "^5.7.0"
+  },
+  "overrides": {
+    "proxy-addr": "^2.0.8",
+    "ip-address": "^10.7.4",
+    "fast-uri": "^3.1.9",
+    "hono": "^4.13.16",
+    "@hono/node-server": "^2.1.11",
+    "body-parser": "^2.4.0",
+    "cross-spawn": "^7.1.2",
+    "qs": "^6.16.1"
   }
 }
