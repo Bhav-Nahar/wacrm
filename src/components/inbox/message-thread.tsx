@@ -27,6 +27,8 @@ import {
   RefreshCw,
   PanelRightOpen,
   PanelRightClose,
+  CircleCheck,
+  RotateCcw,
 } from "lucide-react";
 import { format, isToday, isYesterday, differenceInHours } from "date-fns";
 import { useLocale, useTranslations } from "next-intl";
@@ -765,14 +767,22 @@ export function MessageThread({
       if (!conversation) return;
 
       const supabase = createClient();
-      await supabase
+      // `.select()` because a write RLS refuses comes back as zero rows, not
+      // as an error; the list must not show a chat as done when it isn't.
+      const { data, error } = await supabase
         .from("conversations")
         .update({ status })
-        .eq("id", conversation.id);
+        .eq("id", conversation.id)
+        .select("id");
+      if (error || !data?.length) {
+        if (error) console.error("Failed to update status:", error.message);
+        toast.error(t("statusUpdateFailed"));
+        return;
+      }
 
       onStatusChange(conversation.id, status);
     },
-    [conversation, onStatusChange]
+    [conversation, onStatusChange, t]
   );
 
   const handleOpenTemplates = useCallback(() => {
@@ -1005,6 +1015,7 @@ export function MessageThread({
   const currentStatus = STATUS_OPTIONS.find(
     (s) => s.value === conversation.status
   );
+  const isClosed = conversation.status === "closed";
   const assignedAgentId = conversation.assigned_agent_id ?? null;
   const currentAssignee = profiles.find((p) => p.user_id === assignedAgentId);
   const assignLabel = assignedAgentId
@@ -1022,8 +1033,10 @@ export function MessageThread({
     // Issue #257.
     <div className={cn("flex min-w-0 flex-1 flex-col", DOODLE_BG_CLASSES)}>
       {/* Header — solid card surface sits on top of the doodle so the
-          name/avatar/dropdowns stay legible. */}
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-3 sm:px-4">
+          name/avatar/dropdowns stay legible. A container, because the
+          columns around the thread decide its width, not the viewport:
+          labels give way before the customer's name does. */}
+      <div className="@container flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           {/* Back-to-list button — mobile only. Hidden on lg+ where the
               conversation list is always visible next to the thread. */}
@@ -1044,14 +1057,19 @@ export function MessageThread({
             <h2 className="truncate text-sm font-semibold text-foreground">{displayName}</h2>
             <p className="truncate text-xs text-muted-foreground">
               {contactHandle(contact)}
+              {sessionInfo.remaining && (
+                <span className={cn("@2xl:hidden", sessionInfo.expired && "text-red-400")}>
+                  {` · ${sessionInfo.remaining}`}
+                </span>
+              )}
             </p>
           </div>
-          {/* Session timer badge — hidden on the narrowest phones so
-              the name + back arrow keep their room. */}
+          {/* Session timer badge — joins the line under the name when the
+              header is narrow. */}
           <Badge
             variant="outline"
             className={cn(
-              "ml-1 hidden gap-1 border-border text-[10px] sm:inline-flex sm:ml-2",
+              "ml-2 hidden shrink-0 gap-1 border-border text-[10px] @2xl:inline-flex",
               sessionInfo.expired ? "text-red-400" : "text-primary"
             )}
           >
@@ -1110,6 +1128,22 @@ export function MessageThread({
             </button>
           )}
 
+          {/* One click to finish a chat, or bring it back. */}
+          <button
+            type="button"
+            onClick={() => handleStatusChange(isClosed ? "open" : "closed")}
+            aria-label={isClosed ? t("reopen") : t("markDone")}
+            title={isClosed ? t("reopen") : t("markDone")}
+            className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border border-border px-2 text-xs text-foreground hover:bg-muted"
+          >
+            {isClosed ? (
+              <RotateCcw className="h-3.5 w-3.5" />
+            ) : (
+              <CircleCheck className="h-3.5 w-3.5 text-primary" />
+            )}
+            <span className="hidden @3xl:inline">{isClosed ? t("reopen") : t("markDone")}</span>
+          </button>
+
           {/* Status dropdown */}
           <DropdownMenu>
             <DropdownMenuTrigger className={cn(
@@ -1138,13 +1172,14 @@ export function MessageThread({
           {/* Assign dropdown */}
           <DropdownMenu>
             <DropdownMenuTrigger
+              title={assignLabel}
               className={cn(
                 "inline-flex items-center justify-center h-7 gap-1 px-2 text-xs rounded-md hover:bg-muted",
                 assignedAgentId ? "text-primary" : "text-muted-foreground"
               )}
             >
               <UserPlus className="h-3 w-3" />
-              <span className="hidden sm:inline">{assignLabel}</span>
+              <span className="hidden max-w-32 truncate @xl:inline">{assignLabel}</span>
               <ChevronDown className="h-3 w-3" />
             </DropdownMenuTrigger>
             <DropdownMenuContent

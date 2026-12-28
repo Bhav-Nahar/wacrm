@@ -8,10 +8,35 @@ import {
   matchesContactFilters,
   normalizeConversations,
 } from "@/lib/inbox/conversations";
-import { applyInboxFilter, type InboxFilter } from "@/lib/inbox/inbox-filters";
+import {
+  DATE_RANGES,
+  countSelections,
+  defaultSort,
+  isSlaBreached,
+  matchesDateRange,
+  matchesSelection,
+  sortConversations,
+  waitingSince,
+  type InboxContext,
+  type InboxDateRange,
+  type InboxSelection,
+  type InboxSort,
+} from "@/lib/inbox/inbox-filters";
+import { useAwaitingSince } from "@/hooks/use-awaiting-since";
+import { InboxViewMenu, InboxViewNav } from "@/components/inbox/inbox-view-nav";
 import { cn } from "@/lib/utils";
-import type { Conversation, ConversationStatus, Tag } from "@/types";
-import { Search, ChevronDown, X, Bot, Clock, SquarePen } from "lucide-react";
+import type { Conversation, ConversationStatus, Profile, Tag } from "@/types";
+import {
+  ArrowUpDown,
+  Bot,
+  ChevronDown,
+  Clock,
+  PanelLeftOpen,
+  Search,
+  SquarePen,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { formatDistanceToNow, formatDistanceToNowStrict } from "date-fns";
 import { useAuth } from "@/hooks/use-auth";
 import { useLocale, useTranslations } from "next-intl";
@@ -45,7 +70,7 @@ interface ConversationListProps {
    * without it the key is simply inert.
    */
   onCloseActive?: () => void;
-  initialFilter?: InboxFilter;
+  initialSelection?: InboxSelection;
   onNewConversation?: () => void;
 }
 
@@ -55,6 +80,19 @@ const STATUS_COLORS: Record<ConversationStatus, string> = {
   closed: "bg-muted-foreground",
 };
 
+// Remembers whether the views column is shown (device-scoped).
+const NAV_STORAGE_KEY = "wacrm:inbox:views-open";
+
+// Below this width the views column would squeeze the thread, so the menu
+// stands in for it. Written out in full for Tailwind to find them.
+const NAV_FITS = {
+  showNav: "hidden min-[87.5rem]:flex",
+  showButton: "hidden min-[87.5rem]:inline-flex",
+  hideMenu: "min-[87.5rem]:hidden",
+  narrowList: "min-[87.5rem]:w-72",
+};
+
+const EVERYTHING: InboxSelection = { scope: "all", view: "all" };
 
 export function ConversationList({
   activeConversationId,
@@ -63,30 +101,54 @@ export function ConversationList({
   onConversationsLoaded,
   resyncToken = 0,
   onCloseActive,
-  initialFilter = "all",
+  initialSelection = EVERYTHING,
   onNewConversation,
 }: ConversationListProps) {
   const t = useTranslations("Inbox.conversationList");
-  const { user } = useAuth();
+  const { user, accountId } = useAuth();
   const userId = user?.id ?? null;
   const tGate = useTranslations("GatedButton");
   const canSend = useCan("send-messages");
-  
-  const FILTER_OPTIONS: { label: string; value: InboxFilter }[] = useMemo(() => [
-    { label: t("filterAll"), value: "all" },
-    { label: t("filterUnread"), value: "unread" },
-    { label: t("filterWaiting"), value: "waiting" },
-    { label: t("filterExpiring"), value: "expiring" },
-    { label: t("filterMine"), value: "mine" },
-    { label: t("filterUnassigned"), value: "unassigned" },
-    { label: t("filterBot"), value: "bot" },
-    { label: t("filterOpen"), value: "open" },
-    { label: t("filterPending"), value: "pending" },
-    { label: t("filterClosed"), value: "closed" },
-  ], [t]);
 
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<InboxFilter>(initialFilter);
+  const [selection, setSelection] = useState<InboxSelection>(initialSelection);
+  // Null follows the view's own default order.
+  const [sortChoice, setSortChoice] = useState<InboxSort | null>(null);
+  const sort = sortChoice ?? defaultSort(selection.view);
+  const [members, setMembers] = useState<Pick<Profile, "user_id" | "full_name">[]>([]);
+  const [selectedMember, setSelectedMember] = useState<string | null>(null);
+  const [dateRange, setDateRange] = useState<InboxDateRange | null>(null);
+  const [slaMinutes, setSlaMinutes] = useState<number | null>(null);
+  const awaitingSince = useAwaitingSince(conversations);
+
+  // Starts open to match the server render; reconciled after mount.
+  const [navOpen, setNavOpen] = useState(true);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(NAV_STORAGE_KEY);
+      // One-time hydration-safe read, not a cascade.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      if (stored !== null) setNavOpen(stored === "true");
+    } catch {
+      // localStorage can throw in private-browsing / sandboxed contexts.
+    }
+  }, []);
+  const changeNavOpen = useCallback((open: boolean) => {
+    setNavOpen(open);
+    try {
+      localStorage.setItem(NAV_STORAGE_KEY, String(open));
+    } catch {
+      // Persistence is best-effort.
+    }
+  }, []);
+
+  const handleSelectView = useCallback((next: InboxSelection) => {
+    setSelection(next);
+    setSortChoice(null);
+    // "Assigned to X" contradicts My chats and Unassigned.
+    if (next.scope !== "all") setSelectedMember(null);
+  }, []);
+
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -168,6 +230,32 @@ export function ConversationList({
     };
   }, []);
 
+  useEffect(() => {
+    if (!accountId) return;
+    const supabase = createClient();
+    let cancelled = false;
+    void supabase
+      .from("profiles")
+      .select("user_id, full_name")
+      .eq("account_id", accountId)
+      .order("full_name")
+      .then(({ data }) => {
+        if (!cancelled && data) setMembers(data);
+      });
+    // Without a target there is nothing to breach, so the view stays hidden.
+    void supabase
+      .from("accounts")
+      .select("reply_target_minutes")
+      .eq("id", accountId)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!cancelled) setSlaMinutes(data?.reply_target_minutes ?? null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId]);
+
   // Company options are derived from the loaded conversations — there's no
   // separate companies table, and only companies with a live conversation
   // are worth offering as an inbox filter.
@@ -186,8 +274,24 @@ export function ConversationList({
     return m;
   }, [tags]);
 
+  const context: InboxContext = useMemo(
+    () => ({ now, userId, awaitingSince, slaMinutes }),
+    [now, userId, awaitingSince, slaMinutes],
+  );
+  const counts = useMemo(
+    () => countSelections(conversations, context),
+    [conversations, context],
+  );
+
   const filtered = useMemo(() => {
-    let result = applyInboxFilter(conversations, filter, now, userId);
+    let result = conversations.filter((c) => matchesSelection(c, selection, context));
+
+    if (selectedMember) {
+      result = result.filter((c) => c.assigned_agent_id === selectedMember);
+    }
+    if (dateRange) {
+      result = result.filter((c) => matchesDateRange(c, dateRange, context.now));
+    }
 
     // Contact-based filters (tags via OR logic, exact company match).
     if (selectedTagIds.length > 0 || selectedCompany !== null) {
@@ -209,8 +313,18 @@ export function ConversationList({
       });
     }
 
-    return result;
-  }, [conversations, filter, now, search, selectedTagIds, selectedCompany, userId]);
+    return sortConversations(result, sort, context);
+  }, [
+    conversations,
+    selection,
+    context,
+    sort,
+    search,
+    selectedTagIds,
+    selectedCompany,
+    selectedMember,
+    dateRange,
+  ]);
 
   const toggleTag = useCallback((id: string) => {
     setSelectedTagIds((prev) =>
@@ -309,16 +423,46 @@ export function ConversationList({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [filtered, activeConversationId, onSelect, onCloseActive]);
 
-  const activeFilter = FILTER_OPTIONS.find((o) => o.value === filter);
+  const memberName = members.find((m) => m.user_id === selectedMember)?.full_name;
 
   return (
     // w-full on mobile so the list occupies the whole viewport when it's
     // the single pane showing; fixed 320px on desktop where it shares the
     // row with the thread + contact sidebar.
-    <div className="flex h-full w-full flex-col border-r border-border bg-card lg:w-80">
+    <>
+    {navOpen && (
+      <InboxViewNav
+        selection={selection}
+        onSelect={handleSelectView}
+        counts={counts}
+        showSla={slaMinutes !== null}
+        onCollapse={() => changeNavOpen(false)}
+        className={NAV_FITS.showNav}
+      />
+    )}
+    <div
+      className={cn(
+        "flex h-full w-full flex-col border-r border-border bg-card lg:w-80",
+        navOpen && NAV_FITS.narrowList,
+      )}
+    >
       {/* Search + Filter */}
       <div className="space-y-2 border-b border-border p-3">
         <div className="flex items-center gap-2">
+          {!navOpen && (
+            <button
+              type="button"
+              onClick={() => changeNavOpen(true)}
+              aria-label={t("showViews")}
+              title={t("showViews")}
+              className={cn(
+                "h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground",
+                NAV_FITS.showButton,
+              )}
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          )}
           <div className="relative min-w-0 flex-1">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
@@ -346,31 +490,49 @@ export function ConversationList({
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
-          <DropdownMenu>
-            <DropdownMenuTrigger className="inline-flex items-center justify-center h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground rounded-md hover:bg-muted">
-                {activeFilter?.label ?? t("filterAll")}
-                <ChevronDown className="h-3 w-3" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="start"
-              className="border-border bg-popover"
-            >
-              {FILTER_OPTIONS.map((opt) => (
-                <DropdownMenuItem
-                  key={opt.value}
-                  onClick={() => setFilter(opt.value)}
-                  className={cn(
-                    "text-sm",
-                    filter === opt.value
-                      ? "text-primary"
-                      : "text-popover-foreground"
-                  )}
-                >
-                  {opt.label}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <InboxViewMenu
+            selection={selection}
+            onSelect={handleSelectView}
+            counts={counts}
+            showSla={slaMinutes !== null}
+            className={cn(navOpen && NAV_FITS.hideMenu)}
+          />
+
+          <FilterMenu
+            label={t(`sort.${sort}`)}
+            icon={ArrowUpDown}
+            active={sortChoice !== null}
+            value={sort}
+            options={[
+              { value: "newest", label: t("sort.newest") },
+              { value: "waiting", label: t("sort.waiting") },
+            ]}
+            onChange={setSortChoice}
+          />
+
+          {selection.scope === "all" && members.length > 1 && (
+            <FilterMenu
+              label={memberName ?? t("teamMember")}
+              active={selectedMember !== null}
+              value={selectedMember}
+              options={[
+                { value: null, label: t("anyMember") },
+                ...members.map((m) => ({ value: m.user_id, label: m.full_name })),
+              ]}
+              onChange={setSelectedMember}
+            />
+          )}
+
+          <FilterMenu
+            label={dateRange ? t(`date.${dateRange}`) : t("date.label")}
+            active={dateRange !== null}
+            value={dateRange}
+            options={[
+              { value: null, label: t("date.any") },
+              ...DATE_RANGES.map((r) => ({ value: r, label: t(`date.${r}`) })),
+            ]}
+            onChange={setDateRange}
+          />
 
           {tags.length > 0 && (
             <DropdownMenu>
@@ -522,6 +684,7 @@ export function ConversationList({
                 conversation={conv}
                 isActive={conv.id === activeConversationId}
                 onSelect={handleSelect}
+                breachedSince={isSlaBreached(conv, context) ? waitingSince(conv, context) : null}
                 t={t}
               />
             ))}
@@ -529,6 +692,55 @@ export function ConversationList({
         )}
       </ScrollArea>
     </div>
+    </>
+  );
+}
+
+interface FilterMenuProps<T extends string | null> {
+  label: string;
+  icon?: LucideIcon;
+  /** Highlights the trigger when it narrows or reorders the list. */
+  active: boolean;
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (value: T) => void;
+}
+
+function FilterMenu<T extends string | null>({
+  label,
+  icon: Icon,
+  active,
+  value,
+  options,
+  onChange,
+}: FilterMenuProps<T>) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        className={cn(
+          "inline-flex h-7 max-w-40 items-center justify-center gap-1 rounded-md px-2 text-xs hover:bg-muted",
+          active ? "text-primary" : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        {Icon && <Icon className="h-3 w-3 shrink-0" />}
+        <span className="truncate">{label}</span>
+        <ChevronDown className="h-3 w-3 shrink-0" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-64 w-52 border-border bg-popover">
+        {options.map((o) => (
+          <DropdownMenuItem
+            key={o.value ?? "any"}
+            onClick={() => onChange(o.value)}
+            className={cn(
+              "text-sm",
+              o.value === value ? "text-primary" : "text-popover-foreground",
+            )}
+          >
+            <span className="truncate">{o.label}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -536,6 +748,8 @@ interface ConversationItemProps {
   conversation: Conversation;
   isActive: boolean;
   onSelect: (conversation: Conversation) => void;
+  /** When the wait started, for chats past the reply target. */
+  breachedSince: number | null;
   t: ReturnType<typeof useTranslations>;
 }
 
@@ -543,6 +757,7 @@ function ConversationItem({
   conversation,
   isActive,
   onSelect,
+  breachedSince,
   t,
 }: ConversationItemProps) {
   const dateLocale = getDateLocale(useLocale());
@@ -563,8 +778,9 @@ function ConversationItem({
 
   // How long the customer has been waiting. Strict (no "about") because
   // this is the number an agent triages on.
-  const waitingFor =
-    isWaitingOnUs(conversation) && conversation.last_message_at
+  const waitingFor = breachedSince
+    ? formatDistanceToNowStrict(breachedSince)
+    : isWaitingOnUs(conversation) && conversation.last_message_at
       ? formatDistanceToNowStrict(new Date(conversation.last_message_at))
       : null;
 
@@ -608,8 +824,15 @@ function ConversationItem({
                 exactly the one worth surfacing. */}
             {waitingFor && (
               <span
-                className="flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-700 dark:bg-amber-500/20 dark:text-amber-300"
-                title={t("waitingSince", { duration: waitingFor })}
+                className={cn(
+                  "flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide",
+                  breachedSince
+                    ? "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300"
+                    : "bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300",
+                )}
+                title={t(breachedSince ? "slaBreachedSince" : "waitingSince", {
+                  duration: waitingFor,
+                })}
               >
                 <Clock className="h-2.5 w-2.5" />
                 {waitingFor}

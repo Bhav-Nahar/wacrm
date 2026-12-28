@@ -336,14 +336,6 @@
     },
     "conversationList": {
       "searchPlaceholder": "Buscar conversas...",
-      "filterAll": "Todas",
-      "filterUnread": "Não lidas",
-      "filterWaiting": "Aguardando resposta",
-      "filterUnassigned": "Sem responsável",
-      "filterExpiring": "Janela fechando",
-      "filterOpen": "Abertas",
-      "filterPending": "Pendentes",
-      "filterClosed": "Fechadas",
       "tags": "Tags",
       "company": "Empresa",
       "allCompanies": "Todas as empresas",
@@ -352,11 +344,25 @@
       "noMessagesYet": "Nenhuma mensagem ainda",
       "unknown": "Desconhecido",
       "newMessage": "Nova mensagem",
-      "filterBot": "Bot",
       "botBadge": "Bot",
       "botHandling": "Um fluxo de bot está em execução nesta conversa",
-      "filterMine": "Atribuídas a mim",
-      "waitingSince": "Aguardando resposta há {duration}"
+      "waitingSince": "Aguardando resposta há {duration}",
+      "showViews": "Mostrar visões",
+      "sort": {
+        "newest": "Mais recentes",
+        "waiting": "Maior espera primeiro"
+      },
+      "teamMember": "Membro da equipe",
+      "anyMember": "Qualquer membro",
+      "date": {
+        "label": "Data",
+        "any": "Qualquer data",
+        "today": "Hoje",
+        "yesterday": "Ontem",
+        "last7": "Últimos 7 dias",
+        "last30": "Últimos 30 dias"
+      },
+      "slaBreachedSince": "Aguardando há {duration}, acima da sua meta de resposta"
     },
     "messageThread": {
       "backToConversations": "Voltar às conversas",
@@ -394,7 +400,10 @@
       "assigneeNoLongerMember": "Esse colega não é mais membro desta conta",
       "networkError": "erro de rede",
       "documentFallback": "Documento",
-      "you": "Você"
+      "you": "Você",
+      "markDone": "Marcar como concluída",
+      "reopen": "Reabrir",
+      "statusUpdateFailed": "Não foi possível atualizar o status. Tente novamente."
     },
     "sessionTimer": {
       "expired": "Expirada",
@@ -562,6 +571,27 @@
       "resumed": "IA retomada.",
       "updateError": "Não foi possível atualizar o assistente de IA.",
       "networkError": "Não foi possível conectar ao servidor."
+    },
+    "views": {
+      "title": "Caixa de entrada",
+      "hide": "Ocultar visões",
+      "section": {
+        "all": "Todas as conversas",
+        "mine": "Minhas conversas",
+        "sla": "SLA excedido",
+        "unassigned": "Sem responsável",
+        "more": "Mais"
+      },
+      "view": {
+        "open": "Abertas",
+        "pending": "Pendentes",
+        "awaiting": "Aguardando resposta",
+        "unread": "Não lidas",
+        "closed": "Fechadas",
+        "all": "Todas",
+        "expiring": "Janela se encerrando",
+        "bot": "Bot"
+      }
     }
   },
   "PhoneCountrySelect": {

@@ -336,14 +336,6 @@
     },
     "conversationList": {
       "searchPlaceholder": "대화 검색...",
-      "filterAll": "전체",
-      "filterUnread": "읽지 않음",
-      "filterWaiting": "답장 대기",
-      "filterUnassigned": "미배정",
-      "filterExpiring": "응답 창 종료 임박",
-      "filterOpen": "열림",
-      "filterPending": "대기 중",
-      "filterClosed": "닫힘",
       "tags": "태그",
       "company": "회사",
       "allCompanies": "전체 회사",
@@ -352,11 +344,25 @@
       "noMessagesYet": "아직 메시지가 없습니다",
       "unknown": "알 수 없음",
       "newMessage": "새 메시지",
-      "filterBot": "봇",
       "botBadge": "봇",
       "botHandling": "이 대화에서 봇 플로우가 실행 중입니다",
-      "filterMine": "내 담당",
-      "waitingSince": "{duration} 동안 답장 대기 중"
+      "waitingSince": "{duration} 동안 답장 대기 중",
+      "showViews": "보기 표시",
+      "sort": {
+        "newest": "최신순",
+        "waiting": "오래 기다린 순"
+      },
+      "teamMember": "팀원",
+      "anyMember": "모든 팀원",
+      "date": {
+        "label": "날짜",
+        "any": "모든 날짜",
+        "today": "오늘",
+        "yesterday": "어제",
+        "last7": "최근 7일",
+        "last30": "최근 30일"
+      },
+      "slaBreachedSince": "{duration} 동안 대기 중, 답변 목표 시간 초과"
     },
     "messageThread": {
       "backToConversations": "대화 목록으로 돌아가기",
@@ -394,7 +400,10 @@
       "assigneeNoLongerMember": "해당 팀원은 더 이상 이 계정의 멤버가 아닙니다",
       "networkError": "네트워크 오류",
       "documentFallback": "문서",
-      "you": "나"
+      "you": "나",
+      "markDone": "완료로 표시",
+      "reopen": "다시 열기",
+      "statusUpdateFailed": "상태를 변경하지 못했습니다. 다시 시도하세요."
     },
     "sessionTimer": {
       "expired": "만료됨",
@@ -562,6 +571,27 @@
       "resumed": "AI가 재개되었습니다.",
       "updateError": "AI 어시스턴트를 업데이트하지 못했습니다.",
       "networkError": "서버에 연결할 수 없습니다."
+    },
+    "views": {
+      "title": "받은 편지함",
+      "hide": "보기 숨기기",
+      "section": {
+        "all": "모든 채팅",
+        "mine": "내 채팅",
+        "sla": "SLA 초과",
+        "unassigned": "미배정",
+        "more": "더보기"
+      },
+      "view": {
+        "open": "열림",
+        "pending": "보류",
+        "awaiting": "답변 대기",
+        "unread": "읽지 않음",
+        "closed": "종료",
+        "all": "전체",
+        "expiring": "답변 가능 시간 임박",
+        "bot": "봇"
+      }
     }
   },
   "PhoneCountrySelect": {

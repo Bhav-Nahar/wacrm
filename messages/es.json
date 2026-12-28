@@ -336,14 +336,6 @@
     },
     "conversationList": {
       "searchPlaceholder": "Buscar conversaciones...",
-      "filterAll": "Todas",
-      "filterUnread": "Sin leer",
-      "filterWaiting": "Esperan respuesta",
-      "filterUnassigned": "Sin asignar",
-      "filterExpiring": "Ventana a punto de cerrar",
-      "filterOpen": "Abiertas",
-      "filterPending": "Pendientes",
-      "filterClosed": "Cerradas",
       "tags": "Etiquetas",
       "company": "Empresa",
       "allCompanies": "Todas las empresas",
@@ -352,11 +344,25 @@
       "noMessagesYet": "Aún no hay mensajes",
       "unknown": "Desconocido",
       "newMessage": "Nuevo mensaje",
-      "filterBot": "Bot",
       "botBadge": "Bot",
       "botHandling": "Un flujo de bot se está ejecutando en esta conversación",
-      "filterMine": "Asignadas a mí",
-      "waitingSince": "Esperando respuesta desde hace {duration}"
+      "waitingSince": "Esperando respuesta desde hace {duration}",
+      "showViews": "Mostrar vistas",
+      "sort": {
+        "newest": "Más recientes",
+        "waiting": "Mayor espera primero"
+      },
+      "teamMember": "Miembro del equipo",
+      "anyMember": "Cualquier miembro",
+      "date": {
+        "label": "Fecha",
+        "any": "Cualquier fecha",
+        "today": "Hoy",
+        "yesterday": "Ayer",
+        "last7": "Últimos 7 días",
+        "last30": "Últimos 30 días"
+      },
+      "slaBreachedSince": "Espera {duration}, por encima de tu objetivo de respuesta"
     },
     "messageThread": {
       "backToConversations": "Volver a las conversaciones",
@@ -394,7 +400,10 @@
       "assigneeNoLongerMember": "Ese compañero ya no es miembro de esta cuenta",
       "networkError": "error de red",
       "documentFallback": "Documento",
-      "you": "Tú"
+      "you": "Tú",
+      "markDone": "Marcar como resuelto",
+      "reopen": "Reabrir",
+      "statusUpdateFailed": "No se pudo actualizar el estado. Inténtalo de nuevo."
     },
     "sessionTimer": {
       "expired": "Expirada",
@@ -562,6 +571,27 @@
       "resumed": "IA reanudada.",
       "updateError": "No se pudo actualizar el asistente de IA.",
       "networkError": "No se pudo conectar con el servidor."
+    },
+    "views": {
+      "title": "Bandeja",
+      "hide": "Ocultar vistas",
+      "section": {
+        "all": "Todos los chats",
+        "mine": "Mis chats",
+        "sla": "SLA incumplido",
+        "unassigned": "Sin asignar",
+        "more": "Más"
+      },
+      "view": {
+        "open": "Abiertos",
+        "pending": "Pendientes",
+        "awaiting": "Esperan respuesta",
+        "unread": "No leídos",
+        "closed": "Cerrados",
+        "all": "Todos",
+        "expiring": "Ventana por cerrar",
+        "bot": "Bot"
+      }
     }
   },
   "PhoneCountrySelect": {

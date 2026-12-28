@@ -673,7 +673,7 @@ function InboxPageInner() {
             onConversationsLoaded={handleConversationsLoaded}
             resyncToken={resyncToken}
             onCloseActive={handleCloseActive}
-            initialFilter={parseInboxFilter(searchParams.get("filter"))}
+            initialSelection={parseInboxFilter(searchParams.get("filter"))}
             onNewConversation={handleOpenNewConversation}
           />
         </div>
