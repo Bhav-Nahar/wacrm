@@ -334,7 +334,10 @@
     "page": {
       "whatsappNotConnected": "WhatsApp® no está conectado. Ve a Configuración para conectar tu cuenta.",
       "openConversationFailed": "No se pudo abrir la conversación. Actualiza la bandeja de entrada e inténtalo de nuevo.",
-      "closeFailed": "No se pudo cerrar la conversación"
+      "closeFailed": "No se pudo cerrar la conversación",
+      "chatClosed": "Chat cerrado",
+      "undo": "Deshacer",
+      "undoFailed": "No se pudo reabrir el chat"
     },
     "conversationList": {
       "searchPlaceholder": "Buscar conversaciones...",
@@ -405,7 +408,8 @@
       "you": "Tú",
       "markDone": "Marcar como resuelto",
       "reopen": "Reabrir",
-      "statusUpdateFailed": "No se pudo actualizar el estado. Inténtalo de nuevo."
+      "statusUpdateFailed": "No se pudo actualizar el estado. Inténtalo de nuevo.",
+      "searchChat": "Buscar en el chat"
     },
     "sessionTimer": {
       "expired": "Expirada",
@@ -599,6 +603,22 @@
         "expiring": "Ventana por cerrar",
         "bot": "Bot"
       }
+    },
+    "threadSearch": {
+      "placeholder": "Buscar en este chat...",
+      "noResults": "Sin resultados",
+      "position": "{current} de {total}",
+      "failed": "Error al buscar",
+      "older": "Resultado anterior",
+      "newer": "Resultado más reciente",
+      "close": "Cerrar búsqueda"
+    },
+    "emojiPicker": {
+      "title": "Emojis",
+      "smileys": "Caras",
+      "gestures": "Gestos",
+      "hearts": "Corazones y celebración",
+      "shopping": "Compras"
     }
   },
   "PhoneCountrySelect": {

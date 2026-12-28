@@ -29,6 +29,7 @@ import {
   PanelRightClose,
   CircleCheck,
   RotateCcw,
+  Search,
 } from "lucide-react";
 import { format, isToday, isYesterday, differenceInHours } from "date-fns";
 import { useLocale, useTranslations } from "next-intl";
@@ -52,6 +53,7 @@ import {
 } from "./message-composer";
 import { deleteAccountMedia } from "@/lib/storage/upload-media";
 import { TemplatePicker } from "./template-picker";
+import { ThreadSearch } from "./thread-search";
 import { AiThreadBanner } from "./ai-thread-banner";
 import { buildReplyPreview } from "./reply-quote";
 import {
@@ -432,6 +434,76 @@ export function MessageThread({
     }
   }, [conversationId, loadingOlder, messages, onOlderMessagesLoaded, t]);
 
+  // Search inside this chat. Both hold the conversation they belong to, so
+  // switching threads ends the search (same approach as `openMedia`).
+  const [searchIn, setSearchIn] = useState<string | null>(null);
+  const [searchHit, setSearchHit] = useState<{
+    conversationId: string;
+    messageId: string;
+  } | null>(null);
+  const [loadingHit, setLoadingHit] = useState(false);
+  const hitRunRef = useRef(0);
+  const searchOpen = !!conversationId && searchIn === conversationId;
+  const searchHitId =
+    searchOpen && searchHit?.conversationId === conversationId ? searchHit.messageId : null;
+
+  // A history load still running for the previous chat must not land here.
+  useEffect(
+    () => () => {
+      hitRunRef.current += 1;
+      setLoadingHit(false);
+    },
+    [conversationId],
+  );
+
+  const closeSearch = useCallback(() => {
+    hitRunRef.current += 1;
+    setLoadingHit(false);
+    setSearchIn(null);
+    setSearchHit(null);
+  }, []);
+
+  const showSearchHit = useCallback(
+    async (hit: Pick<Message, "id" | "created_at"> | null) => {
+      const run = ++hitRunRef.current;
+      setLoadingHit(false);
+      setSearchHit(hit && conversationId ? { conversationId, messageId: hit.id } : null);
+      if (!hit || !conversationId || messages.some((m) => m.id === hit.id)) return;
+
+      // The hit is older than what is loaded: fetch everything in between,
+      // so the thread never has a gap in it.
+      let oldest: Pick<Message, "id" | "created_at"> | undefined = messages.find(
+        (m) => !isTempMessage(m),
+      );
+      let older: Message[] = [];
+      let hasOlder = true;
+      setLoadingHit(true);
+      while (oldest && hasOlder && !older.some((m) => m.id === hit.id)) {
+        const { data, error } = await fetchOlderMessagePage(
+          createClient(),
+          conversationId,
+          oldest,
+          MESSAGE_PAGE_SIZE,
+        );
+        if (run !== hitRunRef.current) return;
+        if (error) {
+          console.error("Failed to fetch older messages:", error);
+          toast.error(t("loadOlderFailed"));
+          setLoadingHit(false);
+          return;
+        }
+        const page = ((data ?? []) as Message[]).slice().reverse();
+        older = [...page, ...older];
+        hasOlder = page.length === MESSAGE_PAGE_SIZE;
+        oldest = page[0];
+      }
+      setLoadingHit(false);
+      setOlderPages({ conversationId, hasOlder });
+      onOlderMessagesLoaded?.(older);
+    },
+    [conversationId, messages, onOlderMessagesLoaded, t],
+  );
+
   // Reactions fetch — pulls the current state from the DB. Kept separate
   // from the channel subscription below so a `resyncToken` bump just
   // refetches the rows without also tearing down and rebuilding the
@@ -574,17 +646,28 @@ export function MessageThread({
   }, [conversationId, hasUnread]);
 
   // Auto-scroll to bottom on new messages
+  const seenMessagesRef = useRef<Message[] | null>(null);
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const unchanged = seenMessagesRef.current === messages;
+    seenMessagesRef.current = messages;
     const anchor = scrollAnchorRef.current;
     scrollAnchorRef.current = null;
     if (anchor) {
       el.scrollTop = el.scrollHeight - anchor.scrollHeight + anchor.scrollTop;
       return;
     }
+    // Stay on the search result: any update to the thread (a delivery tick,
+    // a refresh) would otherwise throw the reader back to the bottom.
+    if (searchHitId) {
+      document.getElementById(`msg-${searchHitId}`)?.scrollIntoView({ block: "center" });
+      return;
+    }
+    // Closing the search leaves the reader where they are.
+    if (unchanged) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, searchHitId]);
 
   const handleSend = useCallback(
     async (text: string, replyToId?: string) => {
@@ -1106,6 +1189,20 @@ export function MessageThread({
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => (searchOpen ? closeSearch() : setSearchIn(conversation.id))}
+            aria-label={t("searchChat")}
+            title={t("searchChat")}
+            aria-pressed={searchOpen}
+            className={cn(
+              "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground",
+              searchOpen ? "text-primary" : "text-muted-foreground",
+            )}
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+
           {/* Manual refresh — forces a refetch of the messages + the
               conversation list (the parent bumps its resyncToken). Useful
               when realtime missed an event or the agent just wants to be
@@ -1237,6 +1334,16 @@ export function MessageThread({
         </div>
       </div>
 
+      {searchOpen && (
+        <ThreadSearch
+          key={conversation.id}
+          conversationId={conversation.id}
+          onHit={(hit) => void showSearchHit(hit)}
+          loadingHit={loadingHit}
+          onClose={closeSearch}
+        />
+      )}
+
       {/* Messages Area */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4">
         {loading ? (
@@ -1295,27 +1402,35 @@ export function MessageThread({
                       void postReaction(msg.id, next);
                     };
                     return (
-                      <MessageActions
+                      <div
                         key={msg.id}
-                        message={msg}
-                        onReply={() => handleStartReply(msg)}
-                        onReact={(emoji) => {
-                          if (emoji) void postReaction(msg.id, emoji);
-                        }}
+                        id={`msg-${msg.id}`}
+                        className={cn(
+                          "rounded-lg",
+                          msg.id === searchHitId && "bg-primary/15 ring-4 ring-primary/15",
+                        )}
                       >
-                        <MessageBubble
+                        <MessageActions
                           message={msg}
-                          template={
-                            msg.content_type === "template"
-                              ? matchMessageTemplate(msg, sentTemplates)
-                              : null
-                          }
-                          reply={reply}
-                          reactions={msgReactions}
-                          onToggleReaction={handlePillToggle}
-                          onOpenMedia={handleMediaChange}
-                        />
-                      </MessageActions>
+                          onReply={() => handleStartReply(msg)}
+                          onReact={(emoji) => {
+                            if (emoji) void postReaction(msg.id, emoji);
+                          }}
+                        >
+                          <MessageBubble
+                            message={msg}
+                            template={
+                              msg.content_type === "template"
+                                ? matchMessageTemplate(msg, sentTemplates)
+                                : null
+                            }
+                            reply={reply}
+                            reactions={msgReactions}
+                            onToggleReaction={handlePillToggle}
+                            onOpenMedia={handleMediaChange}
+                          />
+                        </MessageActions>
+                      </div>
                     );
                   })}
                 </div>
@@ -1345,9 +1460,19 @@ export function MessageThread({
       <MessageComposer
         conversationId={conversation.id}
         sessionExpired={sessionInfo.expired}
-        onSend={handleSend}
-        onSendMedia={handleSendMedia}
-        onSendInteractive={handleSendInteractive}
+        // Sending ends a search, so the new message scrolls into view.
+        onSend={(...args) => {
+          closeSearch();
+          return handleSend(...args);
+        }}
+        onSendMedia={(...args) => {
+          closeSearch();
+          return handleSendMedia(...args);
+        }}
+        onSendInteractive={(...args) => {
+          closeSearch();
+          return handleSendInteractive(...args);
+        }}
         onOpenTemplates={handleOpenTemplates}
         replyTo={replyTo}
         onClearReply={() => setReplyTo(null)}
@@ -1356,7 +1481,10 @@ export function MessageThread({
       <TemplatePicker
         open={templateModalOpen}
         onOpenChange={setTemplateModalOpen}
-        onSelect={handleSendTemplate}
+        onSelect={(...args) => {
+          closeSearch();
+          return handleSendTemplate(...args);
+        }}
       />
 
       {/* Full-size viewer for the thread's images/videos. Renders nothing

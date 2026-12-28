@@ -92,6 +92,9 @@ const NAV_FITS = {
   narrowList: "min-[87.5rem]:w-72",
 };
 
+// More would push the rows apart; the rest are counted as "+2".
+const MAX_ROW_TAGS = 2;
+
 const EVERYTHING: InboxSelection = { scope: "all", view: "all" };
 
 export function ConversationList({
@@ -769,6 +772,9 @@ function ConversationItem({
     onSelect(conversation);
   }, [onSelect, conversation]);
 
+  const tags = contact?.tags ?? [];
+  const hiddenTags = tags.slice(MAX_ROW_TAGS);
+
   const timeAgo = conversation.last_message_at
     ? formatDistanceToNow(new Date(conversation.last_message_at), {
         locale: dateLocale,
@@ -864,6 +870,28 @@ function ConversationItem({
             />
           </div>
         </div>
+        {tags.length > 0 && (
+          <div className="mt-1 flex items-center gap-1">
+            {tags.slice(0, MAX_ROW_TAGS).map((tag) => (
+              <span
+                key={tag.id}
+                title={tag.name}
+                className="max-w-24 truncate rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ backgroundColor: `${tag.color}20`, color: tag.color }}
+              >
+                {tag.name}
+              </span>
+            ))}
+            {hiddenTags.length > 0 && (
+              <span
+                className="text-[10px] text-muted-foreground"
+                title={hiddenTags.map((tag) => tag.name).join(", ")}
+              >
+                +{hiddenTags.length}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </button>
   );

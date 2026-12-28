@@ -602,34 +602,54 @@ function InboxPageInner() {
 
   const handleStatusChange = useCallback(
     (conversationId: string, status: ConversationStatus) => {
-      setConversations((prev) =>
-        prev.map((c) => (c.id === conversationId ? { ...c, status } : c))
-      );
-      if (activeConversation?.id === conversationId) {
-        setActiveConversation((prev) => (prev ? { ...prev, status } : prev));
-      }
+      const patch = (c: Conversation) =>
+        c.id === conversationId ? { ...c, status } : c;
+      setConversations((prev) => prev.map(patch));
+      // Checked against the thread open now, not when this was created: an
+      // Undo can arrive after the agent has moved to another chat.
+      setActiveConversation((prev) => (prev ? patch(prev) : prev));
     },
-    [activeConversation]
+    []
   );
 
   /**
-   * `e` shortcut — close the open thread from the keyboard. Same write
-   * the status dropdown in MessageThread performs; duplicated here (four
-   * lines) rather than threaded up through a callback prop, which would
-   * mean rendering the thread just to reach its handler.
+   * `e` shortcut — close the open thread from the keyboard. One stray key
+   * is enough to trigger it, so it always offers a way back.
    */
   const handleCloseActive = useCallback(() => {
     const conv = activeConversation;
     if (!conv || conv.status === "closed") return;
-    const supabase = createClient();
-    void supabase
-      .from("conversations")
-      .update({ status: "closed" })
-      .eq("id", conv.id)
-      .then(({ error }) => {
-        if (error) toast.error(t("closeFailed"));
+    const previous = conv.status;
+
+    // Shows the change at once and takes it back if it was not saved.
+    const save = async (status: ConversationStatus, fallback: ConversationStatus) => {
+      handleStatusChange(conv.id, status);
+      const { data, error } = await createClient()
+        .from("conversations")
+        .update({ status })
+        .eq("id", conv.id)
+        .select("id");
+      if (!error && data?.length) return true;
+      handleStatusChange(conv.id, fallback);
+      return false;
+    };
+
+    void save("closed", previous).then((closed) => {
+      if (!closed) {
+        toast.error(t("closeFailed"));
+        return;
+      }
+      toast.success(t("chatClosed"), {
+        duration: 8000,
+        action: {
+          label: t("undo"),
+          onClick: () =>
+            void save(previous, "closed").then((reopened) => {
+              if (!reopened) toast.error(t("undoFailed"));
+            }),
+        },
       });
-    handleStatusChange(conv.id, "closed");
+    });
   }, [activeConversation, handleStatusChange, t]);
 
   const handleAssignChange = useCallback(

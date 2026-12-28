@@ -131,6 +131,7 @@ function ContactPanel({ contact, onContactUpdated, tab, onTabChange }: ContactPa
           contact_tag_id: ct.id as string,
         }));
       setTags(mapped);
+      return mapped;
     }
   }, [contactId]);
 
@@ -165,7 +166,9 @@ function ContactPanel({ contact, onContactUpdated, tab, onTabChange }: ContactPa
     try {
       if (assignedTag) await deleteContactTag(contactId, tagId);
       else await addContactTag(contactId, tagId);
-      await fetchContactData();
+      const updated = await fetchContactData();
+      // The chat list shows and filters by these too.
+      if (updated) onContactUpdated(contactId, { tags: updated });
     } catch (error) {
       console.error("Failed to update contact tags from inbox:", error);
       toast.error(
@@ -174,7 +177,7 @@ function ContactPanel({ contact, onContactUpdated, tab, onTabChange }: ContactPa
     } finally {
       setSavingTags(false);
     }
-  }, [contactId, fetchContactData, savingTags, tags, tSidebar]);
+  }, [contactId, fetchContactData, onContactUpdated, savingTags, tags, tSidebar]);
 
   const handleCopyPhone = useCallback(async () => {
     // Copies whatever the row displays — a BSUID-only contact has no
