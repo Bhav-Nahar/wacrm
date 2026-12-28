@@ -562,7 +562,12 @@
       "removeTag": "Quitar {tag}",
       "tagUpdateFailed": "No se pudieron actualizar las etiquetas del contacto.",
       "noDeals": "Sin negocios",
-      "addNotePlaceholder": "Agregar una nota..."
+      "addNotePlaceholder": "Agregar una nota...",
+      "details": "Detalles",
+      "editContact": "Editar contacto",
+      "cancel": "Cancelar",
+      "duplicatePhone": "Otro contacto ya tiene este número.",
+      "formerTeammate": "Antiguo miembro del equipo"
     },
     "aiBanner": {
       "pausedTitle": "El asistente de IA está en pausa aquí",

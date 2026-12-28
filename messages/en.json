@@ -562,7 +562,12 @@
       "removeTag": "Remove {tag}",
       "tagUpdateFailed": "Could not update contact tags.",
       "noDeals": "No deals",
-      "addNotePlaceholder": "Add a note..."
+      "addNotePlaceholder": "Add a note...",
+      "details": "Details",
+      "editContact": "Edit contact",
+      "cancel": "Cancel",
+      "duplicatePhone": "Another contact already has this number.",
+      "formerTeammate": "Former teammate"
     },
     "aiBanner": {
       "pausedTitle": "AI assistant is paused here",

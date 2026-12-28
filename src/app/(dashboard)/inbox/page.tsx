@@ -472,6 +472,22 @@ function InboxPageInner() {
     [deepLinkConvId, activeConversation?.id]
   );
 
+  // Shows an edit from the contact panel in the list and header right away.
+  const handleContactUpdated = useCallback(
+    (contactId: string, changes: Partial<Contact>) => {
+      const patch = (conv: Conversation): Conversation =>
+        conv.contact?.id === contactId
+          ? { ...conv, contact: { ...conv.contact, ...changes } }
+          : conv;
+      setConversations((prev) => prev.map(patch));
+      setActiveConversation((prev) => (prev ? patch(prev) : prev));
+      setActiveContact((prev) =>
+        prev?.id === contactId ? { ...prev, ...changes } : prev,
+      );
+    },
+    [],
+  );
+
   const handleSelectConversation = useCallback(
     (conv: Conversation) => {
       // Re-clicking the already-active conversation would clear the
@@ -718,7 +734,10 @@ function InboxPageInner() {
             toggle — which is itself desktop-only — never affects it. */}
         {contactPanelOpen && panelFits && (
           <div className="hidden lg:block">
-            <ContactSidebar contact={activeContact} />
+            <ContactSidebar
+              contact={activeContact}
+              onContactUpdated={handleContactUpdated}
+            />
           </div>
         )}
       </div>

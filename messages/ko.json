@@ -562,7 +562,12 @@
       "removeTag": "{tag} 태그 제거",
       "tagUpdateFailed": "연락처 태그를 업데이트하지 못했습니다.",
       "noDeals": "딜 없음",
-      "addNotePlaceholder": "메모 추가..."
+      "addNotePlaceholder": "메모 추가...",
+      "details": "상세 정보",
+      "editContact": "연락처 수정",
+      "cancel": "취소",
+      "duplicatePhone": "이미 이 번호를 사용하는 연락처가 있습니다.",
+      "formerTeammate": "이전 팀원"
     },
     "aiBanner": {
       "pausedTitle": "이 대화에서 AI 어시스턴트가 일시 중지됨",
