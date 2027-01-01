@@ -105,6 +105,7 @@ export async function POST(request: Request) {
       userPrompt: config.systemPrompt,
       mode: 'draft',
       knowledge,
+      customerMessage: latestUserMessage(messages),
     })
 
     const { text, usage } = await generateReply({ config, systemPrompt, messages })

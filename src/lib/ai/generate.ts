@@ -57,6 +57,20 @@ export async function generateReply(args: GenerateArgs): Promise<GenerateResult>
 }
 
 /**
+ * Remove Markdown that WhatsApp shows as literal characters. Models add
+ * it even when told not to. Single `*bold*` is WhatsApp's own syntax and
+ * is left alone.
+ */
+function stripMarkdown(text: string): string {
+  return text
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) =>
+      label === url ? url : `${label}: ${url}`,
+    )
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/^#{1,6}[ \t]+/gm, '')
+}
+
+/**
  * Split the raw model output into `{ text, handoff, usage }`. The
  * sentinel can appear alone or trailing a partial reply; either way we
  * treat the turn as a handoff and strip the marker from any remaining
@@ -68,6 +82,6 @@ export function parseGeneration(
   usage: AiUsage | null = null,
 ): GenerateResult {
   const handoff = raw.includes(HANDOFF_SENTINEL)
-  const text = raw.split(HANDOFF_SENTINEL).join('').trim()
+  const text = stripMarkdown(raw.split(HANDOFF_SENTINEL).join('')).trim()
   return { text, handoff, usage }
 }

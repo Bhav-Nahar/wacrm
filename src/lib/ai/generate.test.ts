@@ -66,6 +66,14 @@ describe('parseGeneration', () => {
     })
   })
 
+  it('strips Markdown that WhatsApp would show literally', () => {
+    expect(
+      parseGeneration(
+        '## Courses\n**Advanced** course: [details](https://kyics.com/courses/) *now*',
+      ).text,
+    ).toBe('Courses\nAdvanced course: details: https://kyics.com/courses/ *now*')
+  })
+
   it('passes usage straight through', () => {
     const usage = { promptTokens: 10, completionTokens: 5, totalTokens: 15 }
     expect(parseGeneration('Hi', usage)).toEqual({
