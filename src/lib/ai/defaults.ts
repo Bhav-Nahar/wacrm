@@ -1,4 +1,4 @@
-import type { AiProvider } from './types'
+import type { AiProvider, ChatMessage } from './types'
 
 // ============================================================
 // Tunables + prompt scaffold for the AI reply assistant.
@@ -43,32 +43,84 @@ export function aiContextMessageLimit(): number {
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_CONTEXT_MESSAGE_LIMIT
 }
 
+const words = (list: string) => new Set(list.split(' '))
+
+// Everyday words of Hindi and Marathi as typed in Latin letters, with common
+// misspellings. CLEAR words settle it alone; HINT words also exist in other
+// languages ("mala" is Spanish, "hai" Indonesian), so it takes two of them.
+// English words ("main", "he", "have") are left out altogether.
+const HINDI_CLEAR = words(
+  'mujhe muje mujhko hain chahiye chaiye chahie kaise kaisa kitna kitni kitne kahan kyun kyu nahin aap aapka aapki aapke aapko mein sikhna sikhne sikna sikne seekhna seekhne karna karni karne batao bataiye bataye konsa kaunsa kaunsi sakta sakti sakte hoga hogi raha rahi rahe liye',
+)
+const HINDI_HINT = words(
+  'hai ka ki ke ko kya kab kaha mera meri nahi haan wala wali karo hoon aur bhi toh',
+)
+const MARATHI_CLEAR = words(
+  'aahe ahe aahet ahet aahes pahije pahijet majha mazha majhi mazhi tumhi tumhala tumcha tumchi tumche amhi amhala kuthe kadhi kashi kiti sanga nako shikaycha karaycha zala milel asel',
+)
+const MARATHI_HINT = words(
+  'mala kay kaay kasa kase kon konta konte konti ani aani hava havi ka nahi cha chi che madhe',
+)
+// "karaycha", "shikaychay", "ghyayche": the Marathi "want to" ending.
+const MARATHI_ENDING = /[a-z]ych(?:a|i|e|ay|aay|aye|ey)$/
+
+/** Hindi or Marathi typed in Latin letters, or null for anything else. */
+function romanizedLanguage(message: string): 'hindi' | 'marathi' | null {
+  let hindi = 0
+  let marathi = 0
+  for (const word of new Set(message.toLowerCase().match(/[a-z]+/g) ?? [])) {
+    if (HINDI_CLEAR.has(word)) hindi += 2
+    else if (HINDI_HINT.has(word)) hindi += 1
+    if (MARATHI_CLEAR.has(word) || MARATHI_ENDING.test(word)) marathi += 2
+    else if (MARATHI_HINT.has(word)) marathi += 1
+  }
+  if (Math.max(hindi, marathi) < 2) return null
+  return marathi > hindi ? 'marathi' : 'hindi'
+}
+
 /**
- * Tell the model which alphabet to answer in, based on the customer's
- * latest message. "Same language" alone isn't enough: small models answer
- * Roman Hindi ("Muje AI tools sikhne hai") in Devanagari or in English.
- * Returns null when the message has no letters (emoji, a phone number).
+ * Name the reply language outright where we can work it out. "Same language
+ * as the customer" isn't enough: small models answer Roman Hindi ("Muje AI
+ * tools sikhne hai") in English or Devanagari about as often as not.
+ *
+ * Takes the customer's messages oldest first. A one- or two-word answer
+ * ("Beginner", "ok") says little, so it inherits the language before it.
+ * Returns null when nothing can be told (emoji, a phone number).
  */
-function scriptRule(customerMessage: string): string | null {
-  const devanagari = customerMessage.match(/\p{Script=Devanagari}/gu)?.length ?? 0
-  const latin = customerMessage.match(/\p{Script=Latin}/gu)?.length ?? 0
-  const letters = customerMessage.match(/\p{L}/gu)?.length ?? 0
-  // Any Devanagari wins: Hindi/Marathi typed natively is often full of
-  // Latin-script terms ("मुझे Advanced Digital Marketing course करना है").
-  if (devanagari > 0) {
-    return (
-      'The latest customer message is in Devanagari script. Decide whether it is Hindi or Marathi and reply in that language, in Devanagari. ' +
-      'Common English terms and course or product names may stay in English.'
-    )
+function languageRule(customerMessages: string[]): string | null {
+  let sawLatin = false
+  for (const message of [...customerMessages].reverse()) {
+    // Any Devanagari wins: Hindi/Marathi typed natively is often full of
+    // Latin-script terms ("मुझे Advanced Digital Marketing course करना है").
+    if (/\p{Script=Devanagari}/u.test(message)) {
+      return (
+        'The customer writes in Devanagari script. Decide whether it is Hindi or Marathi and reply in that language, in Devanagari. ' +
+        'Common English terms and course or product names may stay in English.'
+      )
+    }
+    const letters = message.match(/\p{L}/gu)?.length ?? 0
+    if (letters === 0) continue
+    if (letters !== message.match(/\p{Script=Latin}/gu)?.length) return null
+
+    const language = romanizedLanguage(message)
+    if (language === 'hindi') {
+      return (
+        'The customer writes Hinglish: Hindi typed in Latin letters. Write the whole reply in Hinglish, in Latin letters only. Do not reply in English and do not use Devanagari. ' +
+        'Example of the language only, not the content: "Ji bilkul! Main aapki madad kar sakta hoon. Aapko kis cheez ki jaankari chahiye?"'
+      )
+    }
+    if (language === 'marathi') {
+      return (
+        'The customer writes Marathi typed in Latin letters. Write the whole reply in Marathi, in Latin letters only. Do not reply in English or Hindi and do not use Devanagari. ' +
+        'Example of the language only, not the content: "Ho, nakkich! Mi tumhala madat karu shakto. Tumhala kashachi mahiti havi aahe?"'
+      )
+    }
+    sawLatin = true
+    if (message.trim().split(/\s+/).length > 2) break
   }
-  if (latin > 0 && latin === letters) {
-    return (
-      'The latest customer message is typed in the Latin alphabet, so every word of your reply must be in the Latin alphabet; do not use Devanagari. ' +
-      'If it is Hindi or Marathi typed in Latin letters (for example "mujhe course karna hai" or "mala course karaycha aahe"), reply in that same romanized language, not in English. ' +
-      'If it is English, reply in English.'
-    )
-  }
-  return null
+  return sawLatin
+    ? 'The customer writes in the Latin alphabet, so reply in the Latin alphabet, in the language they are using. If it is English, reply in English.'
+    : null
 }
 
 /**
@@ -83,11 +135,11 @@ export function buildSystemPrompt(args: {
   mode: 'draft' | 'auto_reply'
   /** Knowledge-base excerpts retrieved for the current question. */
   knowledge?: string[]
-  /** The customer's latest message. Only its script is used; the text
-   *  itself is untrusted and never goes into the system prompt. */
-  customerMessage?: string
+  /** The conversation. Only used to detect the customer's language; the
+   *  text is untrusted and never goes into the system prompt. */
+  messages?: ChatMessage[]
 }): string {
-  const { userPrompt, mode, knowledge, customerMessage = '' } = args
+  const { userPrompt, mode, knowledge, messages = [] } = args
   const parts: string[] = [
     'You are a customer-messaging assistant for a business that uses a WhatsApp CRM. ' +
       'You are shown the recent WhatsApp conversation between the business (assistant) and a customer (user). ' +
@@ -124,12 +176,14 @@ export function buildSystemPrompt(args: {
 
   // Last on purpose: the context above is usually English, and models
   // weigh the end of the prompt most when choosing a reply language.
-  const script = scriptRule(customerMessage)
+  const language = languageRule(
+    messages.filter((m) => m.role === 'user').map((m) => m.content),
+  )
   parts.push(
     'Reply style:\n' +
       "- Mirror the language and script of the customer's latest message, even if it has typos or mixes languages, and even if earlier replies or the context above are in another language. " +
       'If the business instructions require one specific language, follow them instead.\n' +
-      (script ? `- ${script}\n` : '') +
+      (language ? `- ${language}\n` : '') +
       '- Write 1 to 3 short, natural sentences, like a helpful person on WhatsApp.\n' +
       '- Answer the question directly first. Then ask at most one relevant follow-up question, never two.\n' +
       '- Plain text only: no Markdown, headings, bullet lists or tables.',
