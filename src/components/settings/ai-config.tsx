@@ -56,6 +56,7 @@ export function AiConfig() {
   const t = useTranslations('Settings.aiConfig');
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -87,11 +88,12 @@ export function AiConfig() {
 
   const fetchConfig = useCallback(async () => {
     setLoading(true);
+    setLoadError(false);
     try {
       const res = await fetch('/api/ai/config');
       const data = await res.json();
       if (!res.ok) {
-        toast.error(data.error ?? t('loadFailed'));
+        setLoadError(true);
         return;
       }
       if (data.configured) {
@@ -112,7 +114,7 @@ export function AiConfig() {
         setEmbeddingsKeyEdited(false);
       }
     } catch {
-      toast.error(t('loadFailed'));
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -247,11 +249,30 @@ export function AiConfig() {
     }
   };
 
+  // Never fall through to the form here: it would show blank defaults, and
+  // saving those would overwrite the live agent's instructions and switches.
+  // A profile that failed to load leaves no account, so nothing is fetched.
+  if (!profileLoading && (loadError || !accountId)) {
+    return (
+      <div
+        role="alert"
+        className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-muted-foreground"
+      >
+        <p>{t('loadFailed')}</p>
+        <Button
+          variant="outline"
+          onClick={() => (accountId ? void fetchConfig() : window.location.reload())}
+        >
+          {t('retry')}
+        </Button>
+      </div>
+    );
+  }
+
   if (loading || profileLoading) {
     return (
       <div className="flex items-center justify-center py-16 text-muted-foreground">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" /> {t('loadFailed')} {/* Re-using label or a global one, wait, loading is better. Let's use useTranslations from overview or just hardcode Loading... actually I should add loading to aiConfig */}
-        {/* Wait, I didn't add loading to aiConfig. I'll just use loading. */}
+        <Loader2 className="mr-2 h-4 w-4 animate-spin" /> {t('loading')}
       </div>
     );
   }

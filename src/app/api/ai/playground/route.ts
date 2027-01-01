@@ -85,6 +85,7 @@ export async function POST(request: Request) {
       userPrompt: config.systemPrompt,
       mode: 'auto_reply',
       knowledge,
+      customerMessage: latestUserMessage(messages),
     })
 
     const { text, handoff } = await generateReply({ config, systemPrompt, messages })

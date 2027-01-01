@@ -135,11 +135,21 @@ export async function POST(request: Request) {
     const clearEmbeddingsKey = body.embeddings_api_key === null
 
     // Reuse the stored key when the form didn't send a fresh one.
-    const { data: existing } = await supabaseAdmin()
+    const { data: existing, error: existingErr } = await supabaseAdmin()
       .from('ai_configs')
       .select('id, provider, model, base_url, api_key')
       .eq('account_id', accountId)
       .maybeSingle()
+
+    // Without this a failed read looks like "no config yet" and asks the
+    // admin to re-enter a key that is stored and working.
+    if (existingErr) {
+      console.error('[ai/config POST] fetch error:', existingErr)
+      return NextResponse.json(
+        { error: t('ai.loadConfigFailed') },
+        { status: 500 },
+      )
+    }
 
     let apiKeyPlain: string
     let baseUrl: string | null = null
