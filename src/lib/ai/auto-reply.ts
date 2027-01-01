@@ -134,7 +134,7 @@ export async function dispatchInboundToAiReply(
       userPrompt: config.systemPrompt,
       mode: 'auto_reply',
       knowledge,
-      customerMessage: latestUserMessage(messages),
+      messages,
     })
 
     const { text, handoff, usage } = await generateReply({
